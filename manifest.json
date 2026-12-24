@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.arikisonfire.move",
+  "name": "Move",
+  "version": "0.2.0",
+  "author": "arikisonfire",
+  "license": "MIT",
+  "description": "Move your Omarchy setup to another machine: tick the settings, themes, plugins, projects and apps you want, get one file, run it on a fresh install",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Move",
+    "description": "Move this setup to another machine",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {},
+    "schema": []
+  }
+}

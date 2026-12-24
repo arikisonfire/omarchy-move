@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Run the Move engine that ships in this plugin folder.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# -B: a __pycache__ in the plugin folder would make the shell reload all plugins
+exec /usr/bin/python3 -I -B "$here/engine/move.py" "$@"

@@ -1,0 +1,568 @@
+# Move rules: what an export can carry, what it never carries, and how a
+# restore adapts a setup to different hardware.
+#
+# Your own additions go in ~/.config/omarchy-move/rules.local.toml, in the same
+# format. Lists there are appended to the lists here; tables are merged.
+
+# ---------------------------------------------------------------------------
+# ~/.config/omarchy
+# ---------------------------------------------------------------------------
+[omarchy]
+# Top-level entries handled elsewhere (plugins have their own tab) or never
+# worth carrying (old theme symlink of Omarchy 3).
+skip = ["plugins", "current"]
+# Applied to every file in every group, by file name.
+exclude = ["*.bak.*", "*.bak-*", "*.sample", "*~", "*.swp", ".DS_Store", "__pycache__", "*.pyc"]
+
+[omarchy.labels]
+"shell.json" = "Bar layout, widgets, idle timers and plugin settings"
+"shell.toml" = "Machine-level shell overrides (bar size, font size)"
+"extensions" = "Additions to the Omarchy menu"
+"defaults" = "Default choices such as the agent"
+"branding" = "About and screensaver art"
+"hooks" = "Your automation hooks"
+"themed" = "Your app theme templates"
+"backgrounds" = "Extra backgrounds for themes"
+"blue-light.json" = "Blue light filter settings"
+"icons" = "Your icon sets"
+"camera.conf" = "Camera tuning of this laptop"
+
+# Omarchy state that belongs to your setup. Everything else under
+# ~/.local/state/omarchy is runtime state of this machine.
+[state]
+paths = [
+  ".local/state/omarchy/toggles",
+  ".local/state/omarchy/settings",
+  ".local/state/omarchy/theme-backgrounds",
+  ".local/state/omarchy/defaults",
+  ".local/state/omarchy/monitors/settings",
+  # Trackpad Plus: its settings per touchpad, from which it writes
+  # toggles/hypr/zz-local-touchpads.lua
+  ".local/state/omarchy/local-touchpads/settings.json",
+]
+# Marker files whose presence means "do this on the new machine too".
+preinstalls_removed = ".local/state/omarchy/preinstalls-removed"
+
+# ---------------------------------------------------------------------------
+# Hardware
+# ---------------------------------------------------------------------------
+[machine_local]
+# Restored only when the new machine is the same model as this one.
+paths = [
+  ".config/hypr/monitors.lua",
+  ".local/state/omarchy/monitors/settings",
+  ".config/omarchy/camera.conf",
+  ".local/state/omarchy/toggles/hypr/internal-monitor-disable.lua",
+  # Input devices by name. Trackpad Plus rewrites its Lua from settings.json,
+  # so both go together; Omarchy's touchpad and touchscreen switches store the
+  # name of the device they turn off.
+  ".local/state/omarchy/local-touchpads/settings.json",
+  ".local/state/omarchy/toggles/hypr/zz-local-touchpads.lua",
+  ".local/state/omarchy/toggles/hypr/touchpad-disabled-name",
+  ".local/state/omarchy/toggles/hypr/touchscreen-disabled-name",
+]
+
+# Keys dropped from a TOML file when the new machine is a different model.
+[[machine_local.toml_keys]]
+file = ".config/omarchy/shell.toml"
+table = "bar"
+keys = ["size-horizontal", "size-vertical"]
+
+# A plugin that only works with a piece of hardware. Without it on the new
+# machine, the plugin is taken off the bar (and out of any Bar Folder), and
+# single-line keybindings that mention the plugin are commented out. The plugin
+# folder itself is still restored.
+[[hardware.plugin_requires]]
+plugin = "io.github.arikisonfire.keyboard-backlight"
+path = "/sys/class/leds/kbd_backlight"
+label = "keyboard backlight (/sys/class/leds/kbd_backlight)"
+
+# ---------------------------------------------------------------------------
+# Packages
+# ---------------------------------------------------------------------------
+[packages]
+# Never installed on a different platform (another architecture, or Apple
+# Silicon versus PC): kernels, firmware, boot loaders and hardware drivers.
+platform = [
+  "linux", "linux-*", "*-firmware", "*-dkms", "*-ucode",
+  "asahi-*", "*-asahi", "archlinuxarm-*", "m1n1*", "uboot-*", "widevine",
+  "mesa-asahi*", "vulkan-asahi", "vulkan-intel", "vulkan-radeon", "vulkan-nouveau",
+  "nvidia*", "lib32-*", "xf86-video-*", "intel-media-driver", "libva-intel-driver",
+  "libva-nvidia-driver", "intel-lpmd", "thermald", "broadcom-wl*", "tuxedo-*",
+  "asusctl", "t2fanrd", "apple-*", "limine*", "grub*", "efibootmgr",
+  "speakersafetyd", "startup-disk", "tiny-dfr", "muvm", "fex-emu*", "box64",
+  "aura", "aurora-audio", "aurora-bless", "aurora-fwextract", "aurora-scripts", "mesa-aurora", "vulkan-aurora",
+  "alsa-ucm-conf-aurora", "speakerguardd", "avd-fw", "libva-v4l2_request-*",
+]
+# Kernels, boot loaders and what builds the boot image. A restore never
+# installs or removes them, not even on the same kind of machine: a wrong one
+# can leave a machine that does not start. The report lists them as a to-do.
+boot = [
+  "linux", "linux-*", "m1n1*", "uboot-*", "grub*", "limine*", "efibootmgr", "systemd-boot*",
+  "refind*", "asahi-scripts", "asahi-bless", "mkinitcpio*", "dracut", "booster", "*-ucode",
+]
+# The same on a Mac only: elsewhere aura is a program that installs packages.
+boot_apple = ["aura", "aurora-bless", "aurora-scripts"]
+# What the installer puts on every machine besides Omarchy's own package lists.
+installer = [
+  "alsa-firmware", "archlinuxarm-keyring", "base", "base-devel", "btrfs-progs", "cryptsetup", "dosfstools", "git",
+  "gst-plugin-pipewire", "libpulse", "linux-firmware", "lua51", "luarocks", "openssh", "pciutils", "pipewire",
+  "pipewire-alsa", "pipewire-jack", "pipewire-pulse", "snapper", "sof-firmware", "sudo", "systemd-ukify",
+  "wireplumber", "zram-generator",
+]
+# Omarchy's own packages. The new machine's Omarchy brings its own, so they are
+# never carried (a development build of Omarchy would even conflict with them).
+omarchy = ["omarchy", "omarchy-*"]
+
+# ---------------------------------------------------------------------------
+# Desktop and apps
+# ---------------------------------------------------------------------------
+# Desktop defaults: listed in the Apps tab.
+# `exclude` (here and in [[apps]]): a pattern with a slash is a path from the
+# home folder, one without a slash a file or folder name at any depth.
+[[desktop]]
+id = "mimeapps"
+label = "Default apps (mimeapps.list)"
+paths = [".config/mimeapps.list"]
+
+[[desktop]]
+id = "uwsm"
+label = "Session environment (uwsm)"
+paths = [".config/uwsm"]
+
+[[desktop]]
+id = "terminal"
+label = "Default terminal (xdg-terminal-exec)"
+paths = [".config/xdg-terminals.list", ".config/*-xdg-terminals.list"]
+
+[[desktop]]
+id = "environment"
+label = "Environment variables (environment.d)"
+paths = [".config/environment.d"]
+
+[[desktop]]
+id = "icons"
+label = "Your icons (~/.local/share/icons)"
+paths = [".local/share/icons"]
+# rebuilt by the new machine itself
+exclude = ["icon-theme.cache"]
+
+[[desktop]]
+id = "fonts"
+label = "Your fonts (~/.local/share/fonts)"
+paths = [".local/share/fonts"]
+
+[[desktop]]
+id = "app-icons"
+label = "Launcher icons (~/.local/share/applications/icons)"
+paths = [".local/share/applications/icons"]
+
+# App settings: listed in the Settings tab. Only files that differ from the
+# Omarchy default are carried. `after` names a step the restore runs once the
+# files are in place, `todo` a list of texts for its to-do list, and
+# scan = "drop" marks conversations: see claude-history below.
+[[apps]]
+id = "vscode"
+label = "VS Code"
+paths = [
+  ".config/Code/User/settings.json", ".config/Code/User/keybindings.json",
+  ".config/Code/User/snippets", ".config/Code/User/profiles",
+  ".config/Code - OSS/User/settings.json", ".config/Code - OSS/User/keybindings.json",
+  ".config/Code - OSS/User/snippets",
+  ".config/VSCodium/User/settings.json", ".config/VSCodium/User/keybindings.json",
+  ".config/VSCodium/User/snippets",
+]
+
+[[apps]]
+id = "nvim"
+label = "Neovim"
+paths = [".config/nvim"]
+
+[[apps]]
+id = "terminals"
+label = "Terminals (foot, Alacritty, Ghostty, kitty)"
+paths = [".config/foot", ".config/alacritty", ".config/ghostty", ".config/kitty"]
+
+[[apps]]
+id = "shell"
+label = "Shell (bash, readline, compose keys)"
+paths = [".bashrc", ".bash_profile", ".inputrc", ".XCompose"]
+
+[[apps]]
+id = "git"
+label = "Git configuration"
+paths = [".config/git", ".gitconfig"]
+
+[[apps]]
+id = "mise"
+label = "mise tools (reinstalled for the new machine)"
+paths = [".config/mise"]
+after = "mise"
+
+[[apps]]
+id = "tools"
+label = "Terminal tools (btop, lazygit, starship, tmux, fastfetch)"
+paths = [".config/btop", ".config/lazygit", ".config/starship.toml", ".config/tmux", ".tmux.conf", ".config/fastfetch", ".config/lazydocker"]
+
+[[apps]]
+id = "media"
+label = "Media and viewers (mpv, imv, Xournal++)"
+paths = [".config/mpv", ".config/imv", ".config/xournalpp"]
+
+[[apps]]
+id = "gtk"
+label = "GTK settings and file manager bookmarks"
+paths = [".config/gtk-3.0", ".config/gtk-4.0", ".config/fontconfig"]
+
+# Since Omarchy 4.6 the instructions of all coding agents (~/.claude/CLAUDE.md, …) are links to
+# this one file. Its own skills are links as well, which the new machine makes itself.
+[[apps]]
+id = "agents"
+label = "Instructions and skills of all coding agents (~/.agents)"
+paths = [".agents/AGENTS.md", ".agents/skills"]
+
+[[apps]]
+id = "claude-config"
+label = "Claude Code settings (no login, no conversations)"
+paths = [
+  ".claude/settings.json", ".claude/CLAUDE.md", ".claude/commands", ".claude/agents",
+  ".claude/skills", ".claude/hooks", ".claude/output-styles",
+]
+# skills synced from claude.ai come back by themselves after signing in
+exclude = [".claude/skills/synced"]
+
+[[apps]]
+id = "claude-memory"
+label = "Claude Code memory"
+paths = [".claude/projects/*/memory"]
+
+# Conversations of coding agents, so that you can continue them on the new
+# machine. They talk about passwords and tokens all the time, so tokens, keys and
+# passwords in URLs are replaced with <hidden> instead of blocking the transfer,
+# and a file with a private key stays behind.
+[[apps]]
+id = "claude-history"
+label = "Claude Code conversations and plans (to continue them)"
+paths = [".claude/projects", ".claude/plans", ".claude/todos"]
+exclude = [".claude/projects/*/memory/*"]
+scan = "drop"
+
+[[apps]]
+id = "codex"
+label = "Codex CLI: instructions, settings and sessions (no login)"
+paths = [".codex"]
+exclude = [".codex/log/*", ".codex/tmp/*", ".codex/.tmp/*"]
+scan = "drop"
+
+[[apps]]
+id = "pi"
+label = "pi agent: instructions, settings and sessions (no login)"
+paths = [".pi"]
+scan = "drop"
+
+# ---------------------------------------------------------------------------
+# Projects
+# ---------------------------------------------------------------------------
+[projects]
+# Files git does not track are left out when they are only noise.
+junk = [".DS_Store", "*.pyc", "*.swp", "*~"]
+# Folders in your home folder that hold your projects. Every git repository in
+# them travels with its whole history (.git): branches, stashes, commits that
+# exist nowhere else and work you have not committed yet. Folders without git
+# and the files directly in a root (CLAUDE.md, .claude, …) come along too.
+roots = [
+  "Work", "Projects", "projects", "Code", "code", "src", "dev", "git", "repos", "Developer", "dotfiles", ".dotfiles",
+]
+# How deep below a root repositories are looked for. Repositories inside
+# repositories are found at any depth.
+depth = 4
+# A repository above this size starts unticked.
+limit_mb = 1024
+# Dependency folders: an install makes them again, often for this processor
+# only. They stay behind when git ignores them, and always outside git.
+dependencies = [
+  "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+  ".parcel-cache", ".turbo", ".gradle", ".next", ".nuxt", ".svelte-kit", ".zig-cache", "zig-cache",
+]
+# Build folders: they stay behind only when git ignores them. Programs a build
+# made (ignored files that are programs for this processor) stay behind too.
+rebuildable = ["target", "dist", "build", "out", ".cache", "bin", "obj"]
+
+# Plugin state that lives outside the plugin folder.
+[[plugin_state]]
+plugin = "io.github.arikisonfire.rsync"
+label = "omaRSYNC jobs and profiles"
+paths = [".config/omarchy-rsync/state.json"]
+redact = "omarsync"
+
+# ---------------------------------------------------------------------------
+# Apps you installed yourself
+# ---------------------------------------------------------------------------
+# AppImages and downloaded programs (in the home folder, /opt or /usr/local)
+# are built for one processor, so the transfer file does not carry them. It
+# keeps their launchers and links, and the new machine is offered a build that
+# fits its processor, from the source named here and only after you said yes.
+# If that build goes to the old place, the launchers and links come back too.
+[handapps]
+# Folders of tools that install their programs again themselves.
+ignore = [
+  ".local/share/mise", ".local/share/omarchy", ".local/share/flatpak", ".local/share/pnpm",
+  ".local/share/Steam", ".config/omarchy", ".cargo", ".rustup", ".npm", ".bun", ".deno", ".nvm",
+  ".local/share/uv", ".pyenv", ".volta", ".sdkman", ".var", ".steam", "go",
+]
+
+# Where an app comes from on the new machine. `match` is compared with the
+# names of its launchers, its links in ~/.local/bin and its folder (lower case,
+# * as a wildcard). One source per processor (aarch64, x86_64, or any):
+#   github = "owner/repo", asset = "file name"  the newest release, put where the
+#       app was; * matches anything, {arch} is the processor, skip leaves files out.
+#       The download has to match the SHA-256 GitHub lists for it.
+#   aur = "package"     built from the AUR (asks first, like other AUR packages)
+#   repo = "package"    from the official repositories
+#   flatpak = "app id"  from Flathub
+#   todo = "text"       only listed as a to-do
+# A package or a Flatpak brings its own launcher; yours then stays out.
+# Your own entries go in rules.local.toml and win over these.
+[[reinstall]]
+id = "slacky"
+match = ["slacky*"]
+aarch64 = { label = "Slacky AppImage from GitHub", github = "andirsun/Slacky", asset = "Slacky-*-arm64.AppImage" }
+x86_64 = { label = "official Slack app from the AUR", aur = "slack-desktop" }
+
+[[reinstall]]
+id = "cryptomator"
+match = ["cryptomator*"]
+any = { label = "Cryptomator AppImage from GitHub", github = "cryptomator/cryptomator", asset = "cryptomator-*-{arch}.AppImage" }
+
+[[reinstall]]
+id = "joplin"
+match = ["joplin*"]
+aarch64 = { label = "Joplin from Flathub", flatpak = "net.cozic.joplin_desktop" }
+x86_64 = { label = "Joplin AppImage from GitHub", github = "laurent22/joplin", asset = "Joplin-*.AppImage", skip = ["*arm64*"] }
+
+[[reinstall]]
+id = "betterbird"
+match = ["betterbird*", "userapp-betterbird-*"]
+aarch64 = { label = "Betterbird from Flathub", flatpak = "eu.betterbird.Betterbird" }
+x86_64 = { label = "Betterbird from the AUR", aur = "betterbird-bin" }
+
+[[reinstall]]
+id = "veracrypt"
+match = ["veracrypt*"]
+aarch64 = { label = "VeraCrypt AppImage from GitHub", github = "veracrypt/VeraCrypt", asset = "VeraCrypt-*-aarch64.AppImage", skip = ["*legacy*"] }
+x86_64 = { label = "VeraCrypt from the Arch repositories", repo = "veracrypt" }
+
+[[reinstall]]
+id = "sparrow"
+match = ["sparrow*"]
+any = { label = "Sparrow Wallet from GitHub", github = "sparrowwallet/sparrow", asset = "sparrowwallet-*-{arch}.tar.gz", skip = ["*server*"] }
+
+[[reinstall]]
+id = "yt-dlp"
+match = ["yt-dlp"]
+aarch64 = { label = "yt-dlp from GitHub", github = "yt-dlp/yt-dlp", asset = "yt-dlp_linux_aarch64" }
+x86_64 = { label = "yt-dlp from GitHub", github = "yt-dlp/yt-dlp", asset = "yt-dlp_linux" }
+
+[[reinstall]]
+id = "cua-driver"
+match = ["cua-driver*", ".cua-driver"]
+any = { label = "its own installer (to-do)", todo = "Install cua-driver again: see https://github.com/trycua/cua" }
+
+# ---------------------------------------------------------------------------
+# System (/etc and the kernel command line)
+# ---------------------------------------------------------------------------
+[system]
+# Files in these folders that no package owns are offered (unticked).
+# Besides these, the settings of the packages you installed are offered
+# (ticked): their config files you changed, and files you added to their
+# folder /etc/<package name>, such as Samba's /etc/samba/smb.conf.
+scan = [
+  "/etc/modprobe.d", "/etc/udev/rules.d", "/etc/sysctl.d",
+  "/etc/systemd/logind.conf.d", "/etc/systemd/sleep.conf.d",
+  "/etc/systemd/system.conf.d", "/etc/systemd/journald.conf.d",
+]
+# Omarchy writes these itself, for the theme and for its own defaults in the
+# browsers. No package owns them, and the new machine has its own.
+omarchy = [
+  "/etc/*/policies/managed/color.json", "/etc/*/policies/managed/omarchy*.json",
+  "/etc/*/policies/recommended/omarchy*.json",
+]
+
+[[system.known]]
+path = "/etc/modprobe.d/hid_apple.conf"
+when = "apple-silicon"
+label = "Apple keyboard: function keys first (fnmode)"
+
+# Kernel parameters are never changed: one from here that the old machine uses
+# becomes a to-do.
+[[kernel.known]]
+param = "appledrm.show_notch=1"
+when = "apple-silicon"
+label = "MacBook notch: use the whole panel, the bar fills the notch strip"
+
+# ---------------------------------------------------------------------------
+# Never carried
+# ---------------------------------------------------------------------------
+[secrets]
+# File names that are never carried, wherever they appear. Templates of them
+# (.env.example, .sample, .template, .dist) are fine. In a git repository, files
+# git tracks travel all the same and are pointed out: they are in its history.
+names = [
+  ".env", ".env.*", ".netrc", "_netrc", ".git-credentials", ".pgpass", ".my.cnf", ".vault-token", ".htpasswd",
+  "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk", "*.jks", "*.keystore", "*.kdbx", "*.kdb",
+  "id_rsa", "id_rsa.*", "id_ecdsa", "id_ecdsa.*", "id_ed25519", "id_ed25519.*", "id_dsa", "id_dsa.*",
+  "credentials", "credentials.json", "credentials.toml", ".credentials.json", "auth.json", "auth.toml", "oauth*.json",
+  "secrets.json", "secrets.toml", "secrets.yml", "secrets.yaml",
+  "Cookies", "Cookies-journal", "cookies.sqlite*", "Login Data*", "key4.db", "logins.json", "wallet.dat",
+]
+# Files (globs relative to $HOME) the look for secrets skips, because a match
+# there is known not to be a secret.
+allow = []
+
+[[never]]
+reason = "SSH, GPG and other keys"
+paths = [".ssh", ".gnupg", ".cert", ".pki", ".age", ".config/age", ".config/sops", ".putty", ".config/putty"]
+
+[[never]]
+reason = "Key files that unlock your encrypted drives"
+paths = [".config/omarchy/drive-keys"]
+
+[[never]]
+reason = "Saved passwords"
+paths = [
+  ".local/share/keyrings", ".local/share/kwalletd", ".password-store", ".local/share/password-store", ".local/share/gopass",
+  ".config/Bitwarden", ".config/Bitwarden CLI", ".config/1Password", ".config/op", ".config/keepassxc", ".cache/keepassxc",
+  ".config/Proton Pass", ".config/Enpass", ".config/rbw", ".local/share/rbw",
+]
+
+[[never]]
+reason = "Browser profiles: accounts, cookies, history"
+paths = [
+  ".mozilla", ".config/mozilla", ".zen", ".config/zen", ".librewolf", ".config/librewolf", ".floorp", ".waterfox",
+  ".config/chromium", ".config/chromium-*", ".config/google-chrome", ".config/google-chrome-*", ".config/BraveSoftware",
+  ".config/vivaldi*", ".config/microsoft-edge*", ".config/opera*", ".config/helium", ".config/net.imput.helium",
+  ".config/qutebrowser", ".local/share/qutebrowser", ".local/share/epiphany", ".config/epiphany", ".config/falkon",
+  ".tor project", ".local/share/torbrowser",
+]
+# their start options lie next to the profiles and are only settings
+except = [".config/*-flags.conf", ".config/vivaldi-stable.conf"]
+
+[[never]]
+reason = "Mail and calendar accounts"
+paths = [
+  ".thunderbird", ".config/thunderbird", ".config/evolution", ".local/share/evolution", ".config/geary", ".local/share/geary",
+  ".config/goa-1.0", ".config/aerc", ".config/mutt", ".config/neomutt", ".mutt", ".muttrc", ".neomuttrc", ".mbsyncrc",
+  ".config/isyncrc", ".msmtprc", ".config/msmtp", ".offlineimaprc", ".config/offlineimap", ".fetchmailrc", ".config/himalaya",
+  ".config/vdirsyncer", ".config/Proton Mail", ".config/protonmail",
+]
+
+[[never]]
+reason = "Messenger logins and messages"
+paths = [
+  ".config/Slack", ".config/slacky", ".config/Beeper", ".config/BeeperTexts", ".config/discord*", ".config/vesktop",
+  ".config/WebCord", ".config/Element", ".config/Signal", ".config/Signal Beta", ".local/share/signal-cli",
+  ".local/share/TelegramDesktop", ".config/telegram-desktop", ".config/teams*", ".config/Microsoft", ".zoom", ".config/zoomus.conf",
+  ".config/Mattermost", ".config/WhatsApp*", ".config/whatsapp*", ".config/Caprine", ".config/weechat", ".config/irssi", ".irssi",
+  ".config/fractal", ".local/share/fractal", ".config/iamb", ".local/share/iamb", ".purple", ".skypeforlinux", ".config/skypeforlinux",
+]
+
+[[never]]
+reason = "Logins of coding agents and AI apps"
+paths = [
+  ".claude/.credentials.json", ".claude.json", ".claude.json.*", ".config/Claude", ".config/github-copilot", ".copilot",
+  ".config/anthropic", ".config/openai", ".config/codex", ".gemini", ".config/gemini", ".config/goose", ".local/share/goose",
+  ".local/share/opencode", ".config/Cursor", ".cursor", ".config/Windsurf", ".codeium", ".aider*", ".config/amp",
+  ".local/share/amp", ".factory", ".config/ChatGPT", ".config/LM Studio", ".ollama", ".cache/huggingface",
+  ".config/omarchy/agents", ".local/state/omarchy/agents", ".local/state/omarchy/agent-accounts", ".config/cursor", ".grok", ".omp",
+  ".hermes", ".config/Hermes", ".config/Perplexity", ".local/state/perplexity", ".config/muse", ".config/kimchi", ".openclaw",
+  ".qwen", ".minimax", ".kimi", ".kimi-code", ".vibe",
+]
+
+[[never]]
+reason = "Logins of developer tools"
+paths = [
+  ".config/gh", ".config/hub", ".config/glab-cli", ".config/tea", ".docker", ".config/containers/auth.json", ".config/sandboxes",
+  ".npmrc", ".config/npm", ".yarnrc", ".yarnrc.yml", ".pypirc", ".config/pypoetry", ".gem/credentials", ".config/rubygems",
+  ".cargo/credentials", ".cargo/credentials.toml", ".gradle/gradle.properties", ".m2/settings.xml", ".composer/auth.json",
+  ".config/composer/auth.json", ".config/configstore", ".config/netlify", ".vercel", ".config/com.vercel.cli",
+  ".local/share/com.vercel.cli", ".fly", ".railway", ".supabase", ".config/heroku", ".config/doctl", ".config/hcloud",
+  ".config/wrangler", ".config/.wrangler", ".wrangler", ".config/stripe", ".config/ngrok", ".ngrok2", ".cloudflared",
+  ".sentryclirc", ".local/share/atuin", ".config/Postman", ".config/Insomnia", ".config/bruno",
+  ".config/DBeaver", ".local/share/DBeaverData", ".pgpass", ".my.cnf", ".mylogin.cnf",
+]
+
+[[never]]
+reason = "Logins of cloud and server tools"
+paths = [
+  ".aws", ".azure", ".config/gcloud", ".config/azure", ".oci", ".kube", ".config/helm", ".terraform.d",
+  ".terraformrc", ".pulumi", ".vault-token", ".boto", ".s3cfg", ".config/rclone", ".config/restic", ".config/borg", ".borgmatic",
+  ".config/borgmatic", ".config/filezilla", ".config/remmina", ".local/share/remmina", ".config/freerdp", ".config/tailscale",
+  ".config/windows",
+]
+
+[[never]]
+reason = "Accounts of file sync, notes and media apps"
+paths = [
+  ".config/Nextcloud", ".local/share/Nextcloud", ".config/ownCloud", ".dropbox", ".dropbox-dist", ".config/syncthing",
+  ".local/state/syncthing", ".config/onedrive", ".config/insync", ".config/joplin", ".config/joplin-desktop",
+  ".config/Standard Notes", ".config/Notion*", ".config/obsidian", ".config/kdeconnect", ".config/obs-studio", ".config/spotify",
+  ".config/spotify-player", ".cache/spotify-player", ".config/ncspot", ".config/spotifyd", ".config/cliamp", ".config/Plex*",
+  ".local/share/plexmediaplayer", ".config/jellyfin*", ".local/share/jellyfin*", ".config/streamlink",
+  ".config/heroic", ".minecraft", ".local/share/PrismLauncher",
+]
+
+[[never]]
+reason = "VPN accounts and keys"
+paths = [".config/Mullvad VPN", ".config/protonvpn", ".config/Proton", ".config/nordvpn", ".config/openvpn*", ".config/wireguard"]
+
+[[never]]
+reason = "Wallets"
+paths = [
+  ".sparrow", ".electrum", ".bitcoin", ".litecoin", ".ethereum", ".monero", ".config/monero*", ".config/Exodus", ".config/atomic",
+  ".config/Ledger Live", ".config/@trezor", ".config/solana", ".wasabi*", ".config/Bisq*", ".local/share/Bisq*", ".lnd", ".lightning",
+]
+
+# own = true: every machine has its own, so the new one does not list it as something left to do.
+[[never]]
+own = true
+reason = "History of this machine"
+paths = [
+  ".local/state/omarchy/clipboard-history.json", ".local/state/omarchy/omapager", ".local/state/omarchy-rsync",
+  ".*_history", ".histfile", ".local/share/fish/fish_history", ".lesshst", ".viminfo", ".local/share/recently-used.xbel",
+]
+
+[[never]]
+own = true
+path = ".local/state/omarchy/migrations"
+reason = "Omarchy migration state, which must match the installed version"
+
+[[never]]
+reason = "Wi-Fi and VPN connections, with their passwords and keys"
+paths = [
+  "/etc/NetworkManager/system-connections", "/var/lib/iwd", "/etc/wireguard", "/etc/openvpn", "/etc/mullvad-vpn",
+  "/etc/wpa_supplicant", "/etc/ppp",
+]
+
+[[never]]
+own = true
+reason = "Accounts, rights and keys of this machine"
+paths = [
+  "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/subuid", "/etc/subgid", "/etc/machine-id", "/etc/sudoers",
+  "/etc/sudoers.d", "/etc/doas.conf", "/etc/pam.d", "/etc/security", "/etc/polkit-1", "/etc/ssh", "/etc/ssl", "/etc/pki",
+  "/etc/ca-certificates", "/etc/cryptsetup-keys.d", "/etc/crypttab", "/etc/fstab", "/etc/samba/private", "/etc/docker/key.json",
+  "/etc/pacman.d/gnupg", "/etc/letsencrypt", "/etc/msmtprc", "/etc/exim*", "/etc/postfix/sasl_passwd*", "/etc/davfs2/secrets",
+]
+
+# ---------------------------------------------------------------------------
+# "Not captured": other folders under ~/.config and dotfiles in $HOME are
+# offered unticked. These are never offered (noise, caches, or handled above).
+# ---------------------------------------------------------------------------
+[not_captured]
+ignore = [
+  ".cache", ".local", ".config", ".claude", ".vscode", ".vscode-oss", ".npm", ".cargo", ".rustup",
+  ".java", ".gradle", ".m2", ".dotnet", ".nuget", ".bun", ".deno", ".yarn", ".wget-hsts", ".sudo_as_admin_successful", ".Xauthority", ".ICEauthority",
+  ".zcompdump*", ".xsession-errors*", ".steam", ".var",
+  ".config/pulse", ".config/dconf", ".config/ibus", ".config/procps", ".config/session",
+  ".config/menus", ".config/user-dirs.locale", ".config/QtProject.conf", ".config/systemd",
+  ".config/omarchy-rsync", ".config/omarchy-move",
+]
