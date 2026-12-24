@@ -126,6 +126,10 @@ and the theme back. Installed packages, services, groups and files in `/etc` sta
 they are; the report lists them, and earlier versions of changed `/etc` files are kept
 next to it.
 
+A change is undone only in the folder it was made in. If that folder is on another drive
+by then, with a link in its place, Move leaves it alone and says where the version from
+before is.
+
 A project or plugin that is already there with the same content is left alone. If a
 project differs, Move asks, and puts yours aside instead of overwriting it.
 
@@ -265,3 +269,8 @@ nothing on your machine.
 ## License
 
 [MIT](LICENSE)
+
+The icons in the panel are [Material Design Icons](https://pictogrammers.com) by
+Pictogrammers (Apache 2.0) from your Nerd Font. The pictures are set in JetBrains Mono and
+Noto Sans (SIL Open Font License) and show a made-up machine. Names of apps and services
+belong to their owners, and Move is not affiliated with any of them.

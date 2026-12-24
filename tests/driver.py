@@ -94,7 +94,7 @@ if TEST["answers"]:
     if sys.argv[2:3] == ["run"]:
         sys.stdin = Terminal()
 env = move.Env(home=Path(os.environ["HOME"]), omarchy=Path(TEST["omarchy"]), root=Path(TEST["root"]),
-               user=TEST["user"], arch=TEST["arch"])
+               root_uid=os.getuid(), user=TEST["user"], arch=TEST["arch"])
 if sys.argv[2:] == ["items"]:       # the inventory with what the restore steps get to know
     found = move.Collector(env, move.load_rules(move.ENGINE_DIR, env.home), out=move.Out(porcelain=True, stream=sys.stderr),
                            selection=move.Selection.load(move.selection_path(env))).collect()

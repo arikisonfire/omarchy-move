@@ -28,9 +28,12 @@ HERE = Path(__file__).resolve().parent
 ENGINE = HERE.parent / "engine" / "move.py"
 DRIVER = HERE / "driver.py"
 YES = "answer every question with yes"
+os.umask(0o022)       # as on a fresh Omarchy: only root can change the folders of a system
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ENGINE.parent))
 import move  # noqa: E402
+
+move.SUDO = "/bin/false"      # no test asks root for anything: those that need an answer have a stand-in
 
 # Built at runtime so this file never looks like it holds a secret.
 FAKE_TOKEN = "ghp_" + "A1b2C3d4" * 4 + "XyZw"
@@ -130,14 +133,16 @@ case "$1" in
   *) ;;
 esac
 ''',
-    # root's part: everything but the change of owner, which only root can do
+    # root's part: everything but the change of owner, which only root can do. The install of Arch
+    # follows a link among the folders; the one of newer Ubuntu puts a folder in its place.
     "sudo": r'''
 [[ $1 == -- ]] && shift
 cmd=$(basename "$1"); shift
 if [[ $cmd == install ]]; then
   args=()
   while (( $# )); do if [[ $1 == -o || $1 == -g ]]; then shift 2; else args+=("$1"); shift; fi; done
-  exec /usr/bin/install "${args[@]}"
+  gnu=/usr/bin/gnuinstall; [[ -x $gnu ]] || gnu=/usr/bin/install
+  exec "$gnu" "${args[@]}"
 fi
 exec "$cmd" "$@"
 ''',

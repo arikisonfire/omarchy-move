@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pty
+import pwd
 import re
 import select
 import shutil
@@ -28,11 +29,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from test_move import DRIVER, ENGINE, FAKE_KEY, FAKE_TOKEN, FAKE_URL_SECRET, PWA, YES, World, elf, git, make_plugin, write
+from test_move import DRIVER, ENGINE, FAKE_KEY, FAKE_TOKEN, FAKE_URL_SECRET, PWA, SHIMS, YES, World, elf, git, make_plugin, write
 
 import move
 
 ESCAPES = "\x1b]0;owned\x07\x1b[2J\u202egnp"
+
+
+def tree(folder: Path) -> dict:
+    """What is in a folder: files with their text, links with where they lead, folders."""
+    return {p.relative_to(folder).as_posix(): os.readlink(p) if p.is_symlink() else p.read_text() if p.is_file() else None
+            for p in folder.rglob("*")}
 
 
 def fake(start: str, n: int, chars: str = "aB3dE5gH7") -> str:
@@ -81,6 +88,19 @@ class Case(unittest.TestCase):
 
     def world(self) -> SmallWorld:
         return SmallWorld(self.folder())
+
+    def machine(self) -> move.Restore:
+        """The restore of an empty transfer file on a machine with nothing on it, without a terminal."""
+        self.tmp = self.folder()
+        self.home, self.root, self.other = self.tmp / "home", self.tmp / "root", self.tmp / "other"
+        for folder in (self.home, self.root / "etc", self.other):
+            folder.mkdir(parents=True)
+        write(self.tmp / "bundle/manifest.json", json.dumps({
+            "tool": move.NAME, "format": move.FORMAT, "id": "t", "items": [], "files": [], "plugins": [], "projects": [],
+            "source": {"model": "Mac", "arch": "aarch64", "platform": "aarch64/apple", "home": "/home/x"}}))
+        return move.Restore(move.Env(home=self.home, omarchy=self.tmp, root=self.root, root_uid=os.getuid(), user="t"),
+                            self.tmp / "bundle", SimpleNamespace(dry_run=False, yes=False, only="", skip=""),
+                            move.Out(porcelain=True, stream=io.StringIO()))
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +459,74 @@ class TestFiles(Case):
                     with self.assertRaisesRegex(move.Problem, "belongs to another account"):
                         move.output_folder(folder)
 
+    def test_output_folder_below_one_of_others(self):
+        """Who can change a folder above it can put another one in its place."""
+        tmp = self.folder()
+        inner = tmp / "open/mine"
+        inner.mkdir(parents=True)
+        os.symlink(inner, tmp / "link")
+        os.chmod(tmp / "open", 0o777)
+        for path in (inner, tmp / "link", inner / "new"):
+            with self.assertRaisesRegex(move.Problem, f"Other accounts can write to {tmp}/open,"):
+                move.output_folder(path)
+        os.chmod(tmp / "open", 0o1777)
+        self.assertEqual(move.output_folder(tmp / "link"), inner)       # the real one: the link may change
+
+    def test_output_folder_of_your_group(self):
+        """With umask 002 your files belong to a group of your own. Once somebody else is in it, it is not."""
+        folder = self.folder() / "out"
+        folder.mkdir()
+        os.chmod(folder, 0o770)
+        me = pwd.getpwuid(os.getuid()).pw_name
+        for name, members, fine in ((me, [], True), (me, [me], True), (me, [me, "eve"], False), ("users", [], False)):
+            group = SimpleNamespace(gr_name=name, gr_mem=members, gr_gid=folder.stat().st_gid)
+            with mock.patch.object(move.grp, "getgrgid", lambda _i, group=group: group):
+                if fine:
+                    self.assertEqual(move.output_folder(folder), folder)
+                else:
+                    with self.assertRaisesRegex(move.Problem, "Other accounts can write", msg=(name, members)):
+                        move.output_folder(folder)
+
+    def on_two_drives(self, folder: Path):
+        """As if a folder were on another file system than the rest."""
+        real = os.rename
+
+        def rename(src, dest):
+            if len({os.path.realpath(os.path.dirname(p)).startswith(str(folder)) for p in (src, dest)}) == 2:
+                raise OSError(move.errno.EXDEV, "Invalid cross-device link", str(src))
+            real(src, dest)
+        return mock.patch.object(move.os, "rename", rename)
+
+    def test_moving_to_another_drive_is_all_or_nothing(self):
+        tmp = self.folder()
+        there = tmp / "drive"
+        there.mkdir()
+        write(tmp / "a/x", "1")
+        write(tmp / "a/y", "2")
+        os.symlink("x", tmp / "a/link")
+        before, real = tree(tmp), move.copy_file
+
+        def full(src, dest):
+            if src.name == "y":
+                raise OSError(move.errno.ENOSPC, "No space left on device")
+            real(src, dest)
+        with self.on_two_drives(there):
+            with mock.patch.object(move, "copy_file", full), self.assertRaisesRegex(OSError, "No space left"):
+                move.move_any(tmp / "a", there / "a")
+            self.assertEqual(tree(tmp), before)                         # nothing half done, and nothing left over
+            move.move_any(tmp / "a", there / "a")
+        self.assertEqual(tree(tmp), {"drive": None, "drive/a": None, "drive/a/x": "1", "drive/a/y": "2", "drive/a/link": "x"})
+
+    def test_what_is_mounted_in_a_folder_is_not_moved(self):
+        """It would go to the state folder with it, or be deleted after a copy."""
+        tmp = self.folder()
+        write(tmp / "a/usb/x", "on a drive")
+        for mounted in (tmp / "a", tmp / "a/usb"):
+            with mock.patch.object(move, "mount_points", lambda _table, mounted=mounted: {str(mounted)}), \
+                    self.assertRaisesRegex(OSError, "another file system is mounted in it"):
+                move.move_any(tmp / "a", tmp / "b")
+        self.assertEqual(tree(tmp), {"a": None, "a/usb": None, "a/usb/x": "on a drive"})
+
     def test_archives_stay_inside(self):
         tmp = self.folder()
 
@@ -477,31 +565,58 @@ class TestFiles(Case):
 
 
 class TestJournal(Case):
-    """Nothing is lost: what was there before a change, and what came after it."""
+    """Nothing is lost: what was there before a change, and what came after it. And nothing happens
+    outside the home folder, or where the change was not made."""
 
     def setUp(self):
-        self.home = self.folder() / "home"
+        self.tmp = self.folder()
+        self.home = self.tmp / "home"
         self.state = self.home / "state"
         self.state.mkdir(parents=True)
         self.journal = move.Journal(self.home, self.state)
+
+    def keep(self, path: Path, move: bool = False) -> None:
+        """A change up to where something new takes its place."""
+        with self.journal.change(path, move):
+            pass
 
     def undo(self) -> list[str]:
         told = []
         self.failed = move.Journal(self.home, self.state).undo(told.append)
         return told
 
+    def every_change(self, folder: Path) -> dict:
+        """Makes each kind of change there is in a folder. Returns what was in it before."""
+        write(folder / "file", "before")
+        write(folder / "tree/x", "before")
+        write(folder / "removed", "before")
+        os.symlink("before", folder / "link")
+        before = tree(folder)
+        with self.journal.change(folder / "file") as place:
+            move.atomic_write(place, b"after")
+        with self.journal.change(folder / "tree", move=True) as place:
+            write(place / "x", "after")
+        with self.journal.change(folder / "removed", move=True):
+            pass
+        with self.journal.change(folder / "link", move=True) as place:
+            os.symlink("after", place)
+        with self.journal.change(folder / "new/deep/file") as place:
+            move.atomic_write(place, b"after")
+        self.assertEqual(tree(folder), {"file": "after", "tree": None, "tree/x": "after", "link": "after",
+                                        "new": None, "new/deep": None, "new/deep/file": "after"})
+        return before
+
     def test_changes_are_undone_in_reverse(self):
         a, folder = write(self.home / "a", "one"), self.home / "proj"
         write(folder / "x", "before")
-        self.journal.keep(a)
+        self.keep(a)
         move.atomic_write(a, b"two")
-        self.journal.keep(a)
+        self.keep(a)
         move.atomic_write(a, b"three")
-        self.journal.keep(folder, move=True)
+        self.keep(folder, move=True)
         write(folder / "x", "after")
         new = self.home / "new/deep/file"
-        self.journal.make_folders(new)
-        self.journal.keep(new)
+        self.keep(new)
         move.atomic_write(new, b"new")
         self.assertEqual(self.undo(), [])
         self.assertEqual((a.read_text(), (folder / "x").read_text()), ("one", "before"))
@@ -511,6 +626,111 @@ class TestJournal(Case):
         self.assertEqual(self.undo(), [])                           # once is enough
         self.assertEqual(a.read_text(), "one")
 
+    def test_undoing_happens_where_the_change_was_or_not_at_all(self):
+        """What was a folder can be a link by the time you undo, out of the home folder or not."""
+        for n, there in enumerate((self.tmp / "drive", self.home / "moved")):
+            folder = self.home / f"settings{n}"
+            before = self.every_change(folder)
+            os.rename(folder, there)
+            os.symlink(there, folder)
+            after = tree(there)
+            told = self.undo()
+            self.assertEqual(tree(there), after)
+            self.assertEqual((self.failed, len(told)), (5, 5))
+            for name, line in zip(("new/deep/file", "link", "removed", "tree", "file"), told):
+                self.assertRegex(line, f"^~/settings{n}/{name}: in {there}.* now, left as it is")
+                self.assertEqual("The version from before: " in line, name != "new/deep/file")
+            kept = Path(told[-1].partition("The version from before: ")[2])
+            self.assertEqual(kept.read_text(), "before")
+            folder.unlink()
+            os.rename(there, folder)                                # back in its place, it can go on
+            self.assertEqual(self.undo(), [])
+            self.assertEqual(tree(folder), before)
+
+    def test_a_change_behind_a_link_is_undone_where_it_was(self):
+        """Dotfiles: ~/.config/app leads to ~/dotfiles/app, and somewhere else by the time you undo."""
+        app, link, other = self.home / "dotfiles/app", self.home / ".config/app", self.tmp / "other"
+        app.mkdir(parents=True)
+        link.parent.mkdir()
+        os.symlink(app, link)
+        before = self.every_change(link)
+        self.assertTrue(all(e["path"].startswith("dotfiles/app/") for e in self.journal.open()))
+        write(other / "file", "not yours")
+        write(other / "tree/x", "not yours")
+        after = tree(other)
+        link.unlink()
+        os.symlink(other, link)
+        self.assertEqual(self.undo(), [])
+        self.assertEqual((tree(app), tree(other)), (before, after))
+
+    def test_no_change_behind_a_link_that_leads_out(self):
+        other = self.tmp / "other"
+        write(other / "file", "not yours")
+        os.symlink(other, self.home / "app")
+        after = tree(other)
+        for path in ("app/file", "app/new", "app/new/deep/file"):
+            for away in (False, True):
+                with self.assertRaisesRegex(move.Outside, f"^{self.home}/app/\\w+: in {other}, outside your home folder$"):
+                    self.keep(self.home / path, away)
+        self.assertEqual((tree(other), self.journal.open()), (after, []))
+
+    def test_a_folder_that_is_swapped_at_the_last_moment(self):
+        """The change goes to the folder that was looked at, not to what goes by its name a moment later."""
+        folder, seen, other = self.home / "app", self.home / "seen", self.tmp / "other"
+        write(folder / "file", "before")
+        write(other / "file", "not yours")
+
+        def swap(*_a) -> bool:
+            os.rename(folder, seen)
+            os.symlink(other, folder)
+            return False
+        with self.journal.change(folder / "file") as place:
+            swap()
+            move.atomic_write(place, b"after")
+        self.assertEqual((tree(seen), tree(other)), ({"file": "after"}, {"file": "not yours"}))
+        folder.unlink()
+        os.rename(seen, folder)
+        with mock.patch.object(move, "same_content", swap):
+            self.assertEqual(self.undo(), [])
+        self.assertEqual((tree(seen), tree(other)), ({"file": "before"}, {"file": "not yours"}))
+
+    def test_a_journal_somebody_else_wrote(self):
+        """Its lines cannot lead anywhere but from the state folder to the home folder."""
+        other = write(self.tmp / "other", "not yours")
+        write(self.home / "a/x", "after")
+        write(self.state / "kept/1/x", "before")
+        good = {"n": 1, "path": "a/x", "kept": "kept/1/x"}
+        for bad in ({"path": "../other"}, {"path": "a/../../other"}, {"path": str(other)}, {"path": ""}, {"path": "."}, {"path": "a//x"},
+                    {"path": "a/x/"}, {"path": "a/\0"}, {"path": 5}, {"path": None}, {"kept": "../../other"}, {"kept": str(other)},
+                    {"kept": "kept/2/x"}, {"kept": "kept/1/y"}, {"kept": "kept/1/../../../../other"}, {"kept": 1}, {"kept": ["kept/1/x"]},
+                    {"n": 0}, {"n": -1}, {"n": 1.0}, {"n": "1"}, {"n": True}, {"n": None}):
+            write(self.state / "journal.jsonl", json.dumps({**good, **bad}) + "\n")
+            with self.assertRaisesRegex(move.Problem, "a line that Move did not write", msg=bad):
+                move.Journal(self.home, self.state)
+        for line in ("[]", "5", "null", "{}"):
+            write(self.state / "journal.jsonl", line + "\n")
+            with self.assertRaisesRegex(move.Problem, "a line that Move did not write", msg=line):
+                move.Journal(self.home, self.state)
+        write(self.state / "journal.jsonl", json.dumps(good) + "\n")
+        self.assertEqual((self.undo(), (self.home / "a/x").read_text(), other.read_text()), ([], "before", "not yours"))
+
+    def test_links_in_the_state_folder(self):
+        """What was kept comes from there and goes there, not to where a link leads."""
+        a, other = write(self.home / "a", "before"), self.tmp / "other"
+        self.keep(a)
+        move.atomic_write(a, b"after")
+        for name in ("kept", "kept/1"):
+            os.rename(self.state / name, self.tmp / "real")
+            write(other / ("1/a" if name == "kept" else "a"), "not yours")
+            os.symlink(other, self.state / name)
+            seen = tree(other)
+            told = self.undo()
+            self.assertEqual((len(told), self.failed, a.read_text(), tree(other)), (1, 1, "after", seen))
+            self.assertIn(f"{self.state / name} is not a folder of this account", told[0])
+            (self.state / name).unlink()
+            os.rename(self.tmp / "real", self.state / name)
+        self.assertEqual((self.undo(), a.read_text()), ([], "before"))
+
     def test_a_folder_with_something_of_yours_in_it_stays(self):
         self.journal.make_folders(self.home / "new/file")
         write(self.home / "new/mine", "later")
@@ -519,40 +739,61 @@ class TestJournal(Case):
 
     def test_a_run_that_was_cut_off(self):
         a, b = write(self.home / "a", "one"), write(self.home / "b/x", "one")
-        self.journal.keep(a)                                        # stopped before the file was written
+        self.keep(a)                                                # stopped before the file was written
         with mock.patch.object(move, "move_any", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            self.journal.keep(b.parent, move=True)                  # stopped before the folder was moved
+            self.keep(b.parent, move=True)                          # stopped before the folder was moved
         with open(self.state / "journal.jsonl", "a") as f:
             f.write('{"n": 3, "pa')                                 # stopped while writing
         self.assertEqual(self.undo(), [])
         self.assertEqual((a.read_text(), b.read_text()), ("one", "one"))
 
+    def test_the_next_run_after_a_cut(self):
+        """A version that was kept without a line that names it is in nobody's way."""
+        a = write(self.home / "a", "one")
+        with mock.patch.object(move.Journal, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.keep(a)
+        for text in (b"two", b"three"):
+            self.journal = move.Journal(self.home, self.state)
+            self.keep(a)
+            move.atomic_write(a, text)
+        self.assertEqual((self.undo(), a.read_text()), ([], "one"))
+
     def test_undoing_can_go_on_after_an_error(self):
         a, b = write(self.home / "a/x", "one"), write(self.home / "b/x", "one")
-        for path in (a, b):
-            self.journal.keep(path.parent, move=True)
+        new = self.home / "new/x"
+        for path in (a, b, new):
+            self.keep(path if path == new else path.parent, move=True)
             write(path, "two")
         real = move.move_any
 
         def full(src, dest):
-            if "b" in (src.name, dest.name):
+            if {"b", "x"} & {src.name, dest.name}:
                 raise OSError(move.errno.ENOSPC, "No space left on device")
             real(src, dest)
         with mock.patch.object(move, "move_any", full):
-            self.assertEqual(self.undo(), ["~/b: No space left on device"])
+            self.assertEqual(self.undo(), ["~/new/x: No space left on device", "~/b: No space left on device"])
         self.assertEqual((a.read_text(), b.read_text()), ("one", "two"))
         self.assertEqual((self.undo(), self.failed, b.read_text()), ([], 0, "one"))
+        self.assertFalse(new.parent.exists())                       # the folder made for it goes as well, now that it is empty
+
+    def test_a_folder_in_the_way_of_a_file(self):
+        conf = self.home / "conf"
+        write(conf / "x", "before")
+        with self.journal.change(conf) as place:
+            move.atomic_write(place, b"after")
+        self.assertEqual(conf.read_text(), "after")
+        self.assertEqual((self.undo(), (conf / "x").read_text()), ([], "before"))
 
     def test_what_cannot_be_undone_is_said(self):
         a = write(self.home / "a", "one")
-        self.journal.keep(a)
+        self.keep(a)
         a.unlink()
         shutil.rmtree(self.state / "kept")
         self.assertEqual(self.undo(), ["~/a: the version from before is gone"])
         self.assertEqual(self.failed, 1)
 
     def test_kept_versions_are_private(self):
-        self.journal.keep(write(self.home / "a", "one", 0o644))
+        self.keep(write(self.home / "a", "one", 0o644))
         for path in (self.state / "kept", self.state / "kept/1"):
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
         self.assertEqual((self.state / "journal.jsonl").stat().st_mode & 0o777, 0o600)
@@ -1551,6 +1792,118 @@ class TestRestoreSafety(Case):
         self.assertEqual((home / ".config/hypr/bindings.lua").read_text(), "-- default bindings\n")
         self.assertEqual(list((home / ".config/nvim").iterdir()), [])
 
+    def test_rollback_stays_in_your_home_folder(self):
+        """Days after the transfer a folder it changed is on another drive, with a link in its place."""
+        w = self.world()
+        write(w.src_home / ".config/nvim/init.lua", "-- mine\n")
+        run_file = w.export()
+        home, drive = self.target(w), w.tmp / "drive"
+        self.assertEqual(w.restore(run_file, self.env, YES).returncode, 0)
+        hypr = home / ".config/hypr"
+        drive.mkdir()
+        os.rename(hypr, drive / "hypr")
+        os.symlink(drive / "hypr", hypr)
+        after = tree(drive)
+        r = w.restore(run_file, self.env, "--rollback", YES)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        said = re.search(rf"~/\.config/hypr/bindings\.lua: in {drive}/hypr now, left as it is\. The version from before: (\S+)", r.stdout)
+        self.assertEqual(Path(said.group(1)).read_text(), "-- default bindings\n")
+        self.assertIn("1 change could not be undone", r.stderr)
+        self.assertEqual(tree(drive), after)
+        self.assertFalse((home / ".config/nvim").exists())              # the rest is undone
+        hypr.unlink()
+        os.rename(drive / "hypr", hypr)
+        r = w.restore(run_file, self.env, "--rollback", YES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((hypr / "bindings.lua").read_text(), "-- default bindings\n")
+
+    def test_rollback_with_a_foreign_state_folder(self):
+        """What it puts back comes from its own folder, and only a journal of its own is followed."""
+        w = self.world()
+        run_file = w.export()
+        home, other = self.target(w), w.tmp / "other"
+        self.assertEqual(w.restore(run_file, self.env, YES).returncode, 0)
+        bindings, state = home / ".config/hypr/bindings.lua", self.state()
+        lines = (state / "journal.jsonl").read_text()
+        write(other / "secret", "not yours")
+        seen = tree(other)
+        with open(state / "journal.jsonl", "a") as f:
+            f.write(json.dumps({"n": 99, "path": "../../other/secret"}) + "\n")
+        r = w.restore(run_file, self.env, "--rollback", YES)
+        self.assertEqual((r.returncode, tree(other)), (1, seen), r.stdout + r.stderr)
+        self.assertIn("a line that Move did not write. Nothing was changed.", r.stderr)
+        self.assertEqual(bindings.read_text(), "-- mine\n")
+        write(state / "journal.jsonl", lines)
+        write(state / "look.json", json.dumps({"theme": 5, "background": ["x"], "font": {}, "icons": None}))
+        os.rename(state.parent, w.tmp / "moved")
+        os.symlink(w.tmp / "moved", state.parent)
+        r = w.restore(run_file, self.env, "--rollback", YES)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("is not a folder of this account", r.stderr)
+        self.assertEqual(bindings.read_text(), "-- mine\n")
+        state.parent.unlink()
+        os.rename(w.tmp / "moved", state.parent)
+        r = w.restore(run_file, self.env, "--rollback", YES)
+        self.assertEqual((r.returncode, bindings.read_text()), (0, "-- default bindings\n"), r.stdout + r.stderr)
+
+    def test_the_same_file_again_after_a_rollback(self):
+        """Also when a file was put back by hand before: then its old version stays in the state folder."""
+        w = self.world()
+        run_file = w.export()
+        home = self.target(w)
+        bindings = home / ".config/hypr/bindings.lua"
+        for _ in range(2):
+            r = w.restore(run_file, self.env, YES)
+            self.assertEqual((r.returncode, bindings.read_text()), (0, "-- mine\n"), r.stdout + r.stderr)
+            write(bindings, "-- default bindings\n")
+            r = w.restore(run_file, self.env, "--rollback", YES)
+            self.assertEqual((r.returncode, bindings.read_text()), (0, "-- default bindings\n"), r.stdout + r.stderr)
+
+    def removal(self, w: SmallWorld) -> Path:
+        """A transfer that runs Omarchy's own removal of its apps, as that works on the new machine."""
+        write(w.src_home / ".local/state/omarchy/preinstalls-removed", "")
+        write(w.shims / "omarchy-remove-preinstalls", """#!/bin/bash
+echo "omarchy-remove-preinstalls" >> "$SHIM_LOG"
+cd "$HOME/.local/share" && rm -f applications/HEY.desktop icons/hicolor/256x256/apps/hey.png applications/icons/HEY.png
+mkdir -p "$HOME/.local/state/omarchy" && touch "$HOME/.local/state/omarchy/preinstalls-removed"
+""", 0o755)
+        run_file = w.export()
+        share = self.target(w) / ".local/share"
+        for name in ("icons/hicolor/256x256/apps/hey.png", "applications/icons/HEY.png", "icons/hicolor/256x256/apps/other.png"):
+            write(share / name, name)
+        return run_file
+
+    def test_launchers_omarchy_removes_come_back(self):
+        w = self.world()
+        run_file = self.removal(w)
+        share, marker = self.home / ".local/share", self.home / ".local/state/omarchy/preinstalls-removed"
+        before = tree(share)
+        r = w.restore(run_file, self.env, YES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual({p for p in before if p not in tree(share)}, {
+            "applications/HEY.desktop", "applications/icons/HEY.png", "icons/hicolor/256x256/apps/hey.png"})
+        kept = {p.name for p in (self.state() / "kept").rglob("*") if p.is_file()}
+        self.assertIn("HEY.png", kept)
+        self.assertNotIn("other.png", kept)                     # no icon of a launcher
+        r = w.restore(run_file, self.env, "--rollback", YES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((tree(share), marker.exists()), (before, False))
+
+    def test_omarchy_removes_no_launchers_behind_a_link_that_leads_out(self):
+        for name in ("applications", "icons"):
+            w = self.world()
+            run_file = self.removal(w)
+            folder, drive = self.home / ".local/share" / name, w.tmp / "drive"
+            os.rename(folder, drive)
+            os.symlink(drive, folder)
+            seen = tree(drive)
+            r = w.restore(run_file, self.env, YES)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(f"Preinstalled apps: some of their files are in {drive}", r.stdout)
+            self.assertEqual((w.shim_calls("omarchy-remove-preinstalls"), tree(drive)), ([], seen))
+            self.assertIn("omarchy-remove-preinstalls", (self.state() / "report.txt").read_text().split("To do by hand:")[1])
+
     def test_steps_by_name(self):
         w = self.world()
         write(w.src_home / "Work/app/a.txt", "x\n")
@@ -1579,6 +1932,17 @@ class TestRestoreSafety(Case):
         self.assertEqual(r.returncode, 1)
         self.assertIn("already running in another window", r.stderr)
 
+    def test_two_windows(self):
+        """The second one goes on where the first one ended, also when it was opened before that."""
+        a = write(self.machine().home / "a", "one")
+        first, second = (move.Restore(move.Env(home=self.home, omarchy=self.tmp, root=self.root), self.tmp / "bundle",
+                                      SimpleNamespace(dry_run=False, only="", skip=""), move.Out()) for _ in range(2))
+        for r, text in ((first, b"two"), (second, b"three")):
+            with r.alone():
+                r.put_file(a, text, 0o644)
+        self.assertEqual([e["n"] for e in second.journal.open()], [1, 2])
+        self.assertEqual((second.journal.undo(self.fail), a.read_text()), (0, "one"))
+
     def test_system_files(self):
         w = self.world()
         etc = w.src_root / "etc/modprobe.d"
@@ -1604,21 +1968,206 @@ class TestRestoreSafety(Case):
         self.assertEqual(len(installs), 2)
         for call in installs:           # root reads a pipe, never a file that could be swapped
             self.assertIn(" /dev/stdin ", call)
-        self.assertEqual((self.state() / "system-files/etc-modprobe.d-a.conf").read_text(), "options before\n")
+        self.assertEqual((self.state() / "system-files/etc/modprobe.d/a.conf").read_text(), "options before\n")
+
+    def test_system_folders_others_can_lead_away(self):
+        """As it runs: a system file, an app and its link, each below a folder that is no safe way for root."""
+        w = self.world()
+        write(w.src_root / "etc/modprobe.d/a.conf", "options a\n")
+        write(w.src_root / "opt/Sparrow/bin/Sparrow", elf("aarch64"), 0o755)
+        (w.src_root / "usr/local/bin").mkdir(parents=True)
+        os.symlink(w.src_root / "opt/Sparrow/bin/Sparrow", w.src_root / "usr/local/bin/sparrow")
+        write(w.src_home / ".local/share/applications/sparrow.desktop", "[Desktop Entry]\nName=Sparrow\nExec=/usr/local/bin/sparrow %f\n")
+        release = write(w.tmp / "release/Sparrow/bin/Sparrow", elf("x86_64"), 0o755).parents[1]
+        with tarfile.open(w.tmp / "x86.tar.gz", "w:gz") as tar:
+            tar.add(release, arcname="Sparrow")
+        write(w.github, json.dumps({"sparrowwallet/sparrow": {"tag_name": "2.5.5", "assets": [
+            {"name": "sparrowwallet-2.5.5-x86_64.tar.gz", "file": str(w.tmp / "x86.tar.gz")}]}}))
+        run_file = w.export(request={"selection": {"on": ["etc:/etc/modprobe.d/a.conf"], "off": []}})
+        self.target(w)
+        other = w.tmp / "other"
+        for folder in ("etc/modprobe.d", "opt"):
+            (other / folder).mkdir(parents=True)
+            (self.root / folder).parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(other / folder, self.root / folder)
+        r = w.restore(run_file, self.env, YES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([p for p in other.rglob("*") if not p.is_dir()], [])
+        self.assertEqual(w.shim_calls("sudo"), [])
+        report = (self.state() / "report.txt").read_text()
+        self.assertIn(f"/etc/modprobe.d/a.conf: behind /etc/modprobe.d, a link to {other}/etc/modprobe.d, left as it is", report)
+        self.assertIn(f"/opt/Sparrow is behind /opt, a link to {other}/opt.", report)
+
+        for folder in ("etc/modprobe.d", "opt"):        # real folders of root: now it is done, all but the link
+            (self.root / folder).unlink()
+            (self.root / folder).mkdir()
+        (self.root / "usr/local/bin").mkdir(parents=True)
+        os.chmod(self.root / "usr/local/bin", 0o775)
+        r = w.restore(run_file, self.env, "--restart", YES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.root / "etc/modprobe.d/a.conf").read_text(), "options a\n")
+        self.assertEqual((self.root / "opt/Sparrow/bin/Sparrow").read_bytes(), elf("x86_64"))
+        self.assertEqual(list((self.root / "usr/local/bin").iterdir()), [])
+        self.assertIn("/usr/local/bin/sparrow: in /usr/local/bin, which others than root can change, left as it is",
+                      (self.state() / "report.txt").read_text())
+
+
+class TestRoot(Case):
+    """What root writes to: a place that is where its name says, and that only root can change."""
+
+    def restore(self) -> move.Restore:
+        """A restore on a machine whose sudo runs the command as you and remembers it."""
+        r = self.machine()
+        self.log = self.tmp / "asked"
+        shim = write(self.tmp / "sudo", f"#!/bin/bash\necho \"$*\" >> '{self.log}'\n{SHIMS['sudo']}", 0o755)
+        stand_in = mock.patch.object(move, "SUDO", str(shim))
+        stand_in.start()
+        self.addCleanup(stand_in.stop)
+        return r
+
+    @property
+    def asked(self) -> list[str]:
+        """What root was asked for."""
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def system_file(self, r: move.Restore, text: str = "new\n") -> None:
+        write(self.tmp / "bundle/files/root/etc/app/sub/a.conf", text)
+        r.system_file({"path": "root/etc/app/sub/a.conf", "text": True}, "/etc/app/sub/a.conf", "")
 
     def test_a_system_file_that_changes_during_the_question(self):
-        tmp = self.folder()
-        write(tmp / "bundle/manifest.json", json.dumps({
-            "tool": move.NAME, "format": move.FORMAT, "id": "t", "items": [], "files": [], "plugins": [], "projects": [],
-            "source": {"model": "Mac", "arch": "aarch64", "platform": "aarch64/apple", "home": "/home/x"}}))
-        write(tmp / "bundle/files/root/etc/a.conf", "new\n")
-        here = write(tmp / "root/etc/a.conf", "shown\n")
-        r = move.Restore(move.Env(home=tmp / "home", omarchy=tmp, root=tmp / "root", user="t"), tmp / "bundle",
-                         SimpleNamespace(dry_run=False, yes=False, only="", skip=""), move.Out(porcelain=True, stream=io.StringIO()))
-        r.sudo = lambda *_a: self.fail("asked root")
+        r = self.restore()
+        here = write(self.root / "etc/app/sub/a.conf", "shown\n")
         r.ask = lambda _q: (write(here, "changed meanwhile\n"), "y")[1]
-        r.system_file({"path": "root/etc/a.conf", "text": True}, "/etc/a.conf", "")
-        self.assertEqual(r.skipped, ["/etc/a.conf: it changed while you were asked, left as it is"])
+        self.system_file(r)
+        self.assertEqual(r.skipped, ["/etc/app/sub/a.conf: it changed while you were asked, left as it is"])
+        self.assertEqual((here.read_text(), self.asked), ("changed meanwhile\n", []))
+
+    def test_a_folder_that_changes_during_the_question(self):
+        """The way there is looked at again: root would follow a link, and make a folder behind it."""
+        def link(folder):
+            os.rename(folder, self.tmp / "away")
+            os.symlink(self.other, folder)
+
+        def open_up(folder):
+            os.chmod(folder, 0o777)
+        for change in (link, open_up):
+            for folder in ("etc/app", "etc/app/sub", "etc"):
+                r = self.restore()
+                write(self.root / "etc/app/sub/a.conf", "shown\n")
+                write(self.other / "sub/a.conf", "shown\n")            # so that nothing but the way there gives it away
+                write(self.other / "app/sub/a.conf", "shown\n")
+                write(self.other / "a.conf", "shown\n")
+                seen = tree(self.other)
+                r.ask = lambda _q, folder=folder, change=change: (change(self.root / folder), "y")[1]
+                self.system_file(r)
+                self.assertEqual(r.skipped, ["/etc/app/sub/a.conf: it changed while you were asked, left as it is"], (change, folder))
+                self.assertEqual((self.asked, tree(self.other)), ([], seen))
+
+    def test_the_way_to_a_system_file(self):
+        """Every folder there is on the way is a real one that belongs to root and that only root can change."""
+        def link(folder, to):
+            shutil.rmtree(folder)
+            os.symlink(to, folder)
+        for change, why in (
+                (lambda f: None, ""),
+                (lambda f: link(f, self.other), "behind /etc/app, a link to "),
+                (lambda f: link(f, "nowhere"), "behind /etc/app, a link to nowhere"),
+                (lambda f: (shutil.rmtree(f), write(f, "")), "behind /etc/app, which is no folder"),
+                (lambda f: os.chmod(f, 0o775), "in /etc/app, which others than root can change"),
+                (lambda f: os.chmod(f, 0o757), "in /etc/app, which others than root can change"),
+                (lambda f: os.chmod(f, 0o1777), "in /etc/app, which others than root can change"),
+                (lambda f: os.chmod(f, 0o600), "behind /etc/app/sub, which you cannot look at"),
+                (lambda f: os.chmod(self.root, 0o775), "in /, which others than root can change"),
+                (lambda f: shutil.rmtree(f), "")):                      # root makes what is missing
+            r = self.restore()
+            dest = self.root / "etc/app/sub/a.conf"
+            dest.parent.mkdir(parents=True)
+            (self.other / "sub").mkdir()
+            change(self.root / "etc/app")
+            said = r.not_for_root(dest)
+            self.assertTrue(said.startswith(why) if why else said == "", (why, said))
+            self.assertEqual(r.file_as_root(dest, b"new", 0o644), not why, why)
+            self.assertEqual(len(self.asked), 0 if why else 1)          # root does not even start
+            os.chmod(self.root, 0o755)
+            if (self.root / "etc/app").is_dir() and not (self.root / "etc/app").is_symlink():
+                os.chmod(self.root / "etc/app", 0o755)
+            self.assertEqual(dest.is_file(), not why, why)
+            self.assertEqual([p for p in self.other.rglob("*") if p.is_file()], [])
+
+    def test_folders_that_belong_to_somebody_else(self):
+        r = self.restore()
+        r.env.root_uid += 1
+        self.assertEqual(r.not_for_root(self.root / "etc/a.conf"), "in /, which others than root can change")
+        self.assertFalse(r.file_as_root(self.root / "etc/a.conf", b"new", 0o644))
+        self.assertFalse(r.folder_as_root(self.other, self.root / "opt/app"))
+        self.assertEqual(self.asked, [])
+
+    def test_places_root_has_no_business_in(self):
+        r = self.restore()
+        for path in ("usr/lib/a.so", "usr/share/a", "root/.bashrc", "home/x/a", "boot/a", "etc", "a", "etc/../root/a", "usr/localx/a"):
+            for write_it in (lambda dest: r.file_as_root(dest, b"new", 0o644), lambda dest: r.folder_as_root(self.other, dest),
+                             lambda dest: r.write_as_root(dest, ["/usr/bin/ln", "-sT", "/x", str(dest)])):
+                self.assertFalse(write_it(Path(f"{self.root}/{path}")), path)
+        self.assertEqual((self.asked, tree(self.root)), ([], {"etc": None}))
+
+    def test_an_app_goes_into_a_new_folder_only(self):
+        """Not into one that is there, and not through a link that has its name."""
+        r = self.restore()
+        write(self.other / "app/run", "new", 0o755)
+        self.assertTrue(r.folder_as_root(self.other / "app", self.root / "opt/app"))
+        self.assertEqual((self.root / "opt/app/run").read_text(), "new")
+        self.assertEqual([a.split()[1].rsplit("/", 1)[1] for a in self.asked], ["mkdir", "mkdir", "tar"])
+        (self.root / "opt/there").mkdir()
+        (self.other / "empty").mkdir()
+        os.symlink(self.other / "empty", self.root / "opt/link")
+        for name in ("there", "link"):
+            self.assertFalse(r.folder_as_root(self.other / "app", self.root / "opt" / name))
+        self.assertEqual((tree(self.root / "opt/there"), tree(self.other / "empty")), ({}, {}))
+
+
+class TestWhoWrites(unittest.TestCase):
+    """A list of all that changes files, so that a new place does not go unseen: what is in the home
+    folder of the new machine changes through the journal only, and root writes in one place only."""
+
+    CHANGES = {"rename", "replace", "unlink", "rmdir", "mkdir", "makedirs", "symlink", "link", "hardlink_to", "symlink_to", "chmod", "fchmod",
+               "write_bytes", "write_text", "rmtree", "move", "copyfile", "copytree", "copy", "copy2", "touch", "utime", "remove", "removedirs",
+               "renames", "truncate", "ftruncate", "extract", "extractall", "chown", "lchown", "fchown", "mknod", "setxattr"}
+    OWN = {"atomic_write", "write_new", "copy_file", "copy_tree", "copy_any", "move_any", "remove_tree"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.calls = {}
+
+        def look(node, where):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.Call):
+                    f = child.func
+                    on = ast.unparse(f.value) if isinstance(f, ast.Attribute) else ""
+                    cls.calls.setdefault(where, set()).add((on, f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")))
+                look(child, f"{where}.{child.name}".strip(".") if isinstance(child, (ast.FunctionDef, ast.ClassDef)) else where)
+        look(ast.parse(ENGINE.read_text()), "")
+
+    def callers(self, names) -> set:
+        """The functions of the restore and of the journal that call one of these. Text has a replace() too."""
+        return {where for where, calls in self.calls.items() if where.startswith(("Restore.", "Journal."))
+                and any(name in names and (name != "replace" or on == "os") for on, name in calls)}
+
+    def test_changes_in_the_home_folder(self):
+        self.assertEqual(self.callers(self.CHANGES | self.OWN), {
+            # the way to a place is open while they work
+            "Journal.make_folders", "Journal.keep", "Journal.undo_change", "Journal.put_aside",
+            "Restore.put_file", "Restore.put_link", "Restore.put_folder", "Restore.put_new",
+            # in the state folder and in a work folder only
+            "Journal.write", "Restore.mark", "Restore.hand_over", "Restore.step_appearance", "Restore.system_file", "Restore.step_report", "Restore.save_record",
+            "Restore.run", "Restore.rollback", "Restore.download_app"})
+        for where in ("Restore.put_file", "Restore.put_link", "Restore.put_new", "Restore.put_folder"):
+            self.assertTrue({"change", "place"} & {name for on, name in self.calls[where] if on == "self.journal"}, where)
+
+    def test_what_root_does(self):
+        self.assertEqual(self.callers({"sudo"}), {"Restore.write_as_root", "Restore.ensure_remote", "Restore.step_services", "Restore.start_unit"})
+        self.assertEqual(self.callers({"write_as_root"}), {"Restore.file_as_root", "Restore.folder_as_root", "Restore.put_back"})
+        named = {line.strip() for line in ENGINE.read_text().splitlines() if re.search(r"\bSUDO\b", line)}
+        self.assertEqual(len(named), 3, named)          # its path, sudo(), and the stream folder_as_root unpacks in the folder it just made
 
 
 # ---------------------------------------------------------------------------

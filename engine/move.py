@@ -53,7 +53,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 FORMAT = 2
 NAME = "omarchy-move"               # its command, its folders and its files
 ENGINE_DIR = Path(__file__).resolve().parent
@@ -97,7 +97,8 @@ LAUNCHER_NAME = re.compile(r"[^/\0]+\.desktop")
 BROWSER_APP = re.compile(r"(?:--app-id=|(?:^|\.)[a-z]+-)[a-p]{32}(?![a-z0-9])")
 # Where an app somebody installed by hand can be, and where a link to it
 APP_PLACES = ("~/", "/opt/", "/usr/local/")
-LINK_PLACES = (*APP_PLACES, "/usr/bin/", "/bin/")
+LINK_PLACES = (*APP_PLACES, "/usr/bin/")
+ROOT_PLACES = ("/etc/", "/opt/", "/usr/local/", "/usr/bin/")     # all that root ever writes to
 NO_SPACE = {errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EROFS}
 ROOT_GROUPS = {"root", "wheel", "sudo", "disk", "docker", "libvirt", "incus-admin", "lxd"}     # their members can become root
 # Tags of a folder with work in it that this machine may have the only copy of
@@ -321,11 +322,71 @@ def remove_tree(path: Path) -> None:
     def retry(func, name, _error):
         for p in (os.path.dirname(name), name):
             with contextlib.suppress(OSError):
-                if not os.path.islink(p):
+                if under(str(p), (str(path),)) and not os.path.islink(p):
                     os.chmod(p, 0o700)
         with contextlib.suppress(OSError):
-            func(name)
+            func(name) if func in (os.unlink, os.rmdir) else shutil.rmtree(name)
     shutil.rmtree(path, onexc=retry)
+
+
+@contextlib.contextmanager
+def folder_beside(path: Path):
+    """A private folder next to a place, for what is not complete yet or about to go."""
+    tmp = Path(tempfile.mkdtemp(prefix=f".{NAME}-", dir=path.parent))
+    try:
+        yield tmp
+    finally:
+        remove_tree(tmp)
+
+
+class Outside(OSError):
+    """A place that lies somewhere else than it should."""
+
+    def __str__(self) -> str:
+        return f"{self.filename}: {self.strerror}"
+
+
+@contextlib.contextmanager
+def way_to(path: Path, base: Path, name: str = "", links: bool = False):
+    """The way to a place below the folder `base`, for a change to it, and where the place really is,
+    as a path from `base`. The folder it is in is opened and looked at, and the change goes through
+    the open folder: it happens in the one that was looked at, whatever has its name by then.
+
+    There must be no link on the way. With `links` there may be some, as long as they stay in `base`
+    (called `name`)."""
+    fd = os.open(path.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    held = f"/proc/self/fd/{fd}"
+    try:
+        real, top = Path(os.readlink(held)), Path(os.path.realpath(base))
+        if links and not real.is_relative_to(top):
+            raise Outside(errno.EPERM, f"in {real}, outside {name}", str(path))
+        if not links and real != top / path.parent.relative_to(base):
+            raise Outside(errno.EPERM, f"in {real} now", str(path))
+        yield Path(held, path.name), (real.relative_to(top) / path.name).as_posix()
+    except OSError as e:
+        for which in ("filename", "filename2"):     # say it with the name people know
+            said = str(getattr(e, which) or "")
+            if said.startswith(held + "/"):
+                setattr(e, which, str(path.parent) + said[len(held):])
+        raise
+    finally:
+        os.close(fd)
+
+
+def gone(path: Path) -> bool:
+    """Nothing is there. That it cannot be looked at is an error, not a no."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    return False
+
+
+def mount_points(table: str) -> set:
+    """Folders where another file system is mounted (USB drives, FUSE, network shares), from the
+    kernel's table of them."""
+    rows = [line.split() for line in table.splitlines()]
+    return {re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), row[4]) for row in rows if len(row) > 4}
 
 
 def copy_file(src: Path, dest: Path) -> None:
@@ -432,7 +493,7 @@ def work_folder(home: Path):
 
 def clear_leftovers(base: Path) -> None:
     """Deletes work folders whose program is gone (killed, or a power cut)."""
-    if not base.is_dir():
+    if base.is_symlink() or not base.is_dir():
         return
     with locked(base / "lock"):
         for folder in base.glob("work-*"):
@@ -626,7 +687,8 @@ class Out:
 class Env:
     home: Path
     omarchy: Path = Path("/usr/share/omarchy")
-    root: Path = Path("/")              # the tests put a fake system here
+    root: Path = Path("/")              # the tests put a fake system here,
+    root_uid: int = 0                   # which belongs to whoever runs them
     user: str = ""
     arch: str = field(default_factory=platform.machine)
 
@@ -1099,17 +1161,9 @@ class Collector:
         self.key_paths: set[str] = set()  # every file or folder left out for its name, for the notes
 
     def mount_points(self) -> set:
-        """Folders where another file system is mounted (USB drives, FUSE, network shares).
-        A walk never enters them: their content is not this machine's setup, and a dead
-        FUSE mount would block the walk."""
-        out = set()
-        for line in read_text(self.env.sys("/proc/self/mountinfo")).splitlines():
-            parts = line.split()
-            if len(parts) > 4:
-                out.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4]))
-        out.discard(str(self.home))
-        out.discard("/")
-        return out
+        """A walk never enters another file system: its content is not this machine's setup, and a
+        dead FUSE mount would block the walk."""
+        return mount_points(read_text(self.env.sys("/proc/self/mountinfo"))) - {str(self.home), "/"}
 
     # -- leftovers ----------------------------------------------------------
 
@@ -1845,7 +1899,7 @@ class Collector:
             root = self.app_root(real)
             g = groups.setdefault(str(root), {"root": root, "main": real, "launchers": [], "links": {}, "icons": {}, "lost": []})
             if path != real and path.is_symlink():
-                at = self.portable(path)
+                at = re.sub("^/bin/", "/usr/bin/", self.portable(path))     # the same folder on Arch
                 if in_places(at, LINK_PLACES):
                     g["links"][at] = self.portable(real)
                 else:
@@ -2917,20 +2971,26 @@ def build_report(inv: Inventory, chosen: list, extra: list[str]) -> str:
 
 
 def output_folder(path: Path) -> Path:
-    """The folder for the transfer file, checked before the work starts."""
+    """The folder for the transfer file, checked before the work starts. Nobody else can change it, or
+    one of the folders above it: that would be enough to put another folder in its place."""
     try:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        info = os.stat(path)
+        path = Path(os.path.realpath(path))
         with tempfile.NamedTemporaryFile(prefix=f".{NAME}-", dir=path) as f:
-            has_rights = os.fstat(f.fileno()).st_mode & 0o777 == 0o600      # a FAT or NTFS drive has none
+            if os.fstat(f.fileno()).st_mode & 0o777 != 0o600:       # a FAT or NTFS drive has no rights
+                return path
+        way = [(p, os.stat(p)) for p in (path, *path.parents)]
     except OSError as e:
         raise Problem(f"Cannot write to {path}: {e.strerror}") from e
-    if has_rights and info.st_uid not in (os.getuid(), 0):
-        raise Problem(f"{path} belongs to another account, which could swap the transfer file: choose another folder")
-    # a group of your own with nobody else in it (umask 002) is no other account
-    shared = 0o022 if info.st_gid != os.getgid() or grp.getgrgid(info.st_gid).gr_name != pwd.getpwuid(os.getuid()).pw_name else 0o002
-    if has_rights and info.st_mode & shared and not info.st_mode & stat.S_ISVTX:
-        raise Problem(f"Other accounts can write to {path}, so they could swap the transfer file: choose another folder")
+    me, own = pwd.getpwuid(os.getuid()), None
+    with contextlib.suppress(KeyError):     # a group of your own with nobody else in it is no other account
+        group = grp.getgrgid(os.getgid())
+        own = group.gr_gid if group.gr_name == me.pw_name and not {*group.gr_mem} - {me.pw_name} else None
+    for p, info in way:
+        if info.st_uid not in (me.pw_uid, 0):
+            raise Problem(f"{p} belongs to another account, which could swap the transfer file: choose another folder")
+        if info.st_mode & (0o002 if info.st_gid == own else 0o022) and not info.st_mode & stat.S_ISVTX:
+            raise Problem(f"Other accounts can write to {p}, so they could swap the transfer file: choose another folder")
     return path
 
 
@@ -3345,17 +3405,23 @@ def copy_any(src: Path, dest: Path) -> None:
 
 
 def move_any(src: Path, dest: Path) -> None:
-    """Moves a file, a link or a folder; to another file system as a complete copy first."""
+    """Moves a file, a link or a folder. To another file system it goes as a copy, which gets its
+    name when it is complete, and the old one loses its name before it is deleted: whenever this is
+    cut off, what has one of the two names is whole."""
+    real = os.path.join(os.path.realpath(src.parent), src.name)
+    mounted = mount_points(Path("/proc/self/mountinfo").read_text(errors="replace"))
+    if any(under(m, (real,)) for m in mounted):     # what is on it would be moved or deleted as well
+        raise OSError(errno.EBUSY, "another file system is mounted in it", str(src))
     try:
         os.rename(src, dest)
+        return
     except OSError as e:
         if e.errno != errno.EXDEV:
             raise
-        copy_any(src, dest)
-        if src.is_dir() and not src.is_symlink():
-            remove_tree(src)
-        else:
-            src.unlink()
+    with folder_beside(src) as old, folder_beside(dest) as new:
+        copy_any(src, new / "copy")
+        os.rename(new / "copy", dest)
+        os.rename(src, old / "original")
 
 
 def same_content(a: Path, b: Path) -> bool:
@@ -3371,20 +3437,42 @@ def same_content(a: Path, b: Path) -> bool:
 class Journal:
     """What was in the home folder before a restore changed it. Each entry is written before its
     change, so a run that was cut off can be undone too. Nothing is ever deleted: a version that
-    makes room is moved to the state folder, when changing something and when undoing it."""
+    makes room is moved to the state folder, when changing something and when undoing it.
+
+    Days can lie between a change and its undoing, and what was a folder can be a link to another
+    drive by then. So an entry says where the change really happened, without the links that led
+    there, and it is undone in that very place, on a way without links, or not at all."""
 
     def __init__(self, home: Path, state: Path):
         self.home, self.state, self.file = home, state, state / "journal.jsonl"
-        self.last = max([e["n"] for e in self.read()], default=0)
+        # a run that was cut off, or undone, can have left a version that no entry names any more
+        kept = [int(p.name) for p in (state / "kept").glob("*") if p.name.isdecimal()]
+        self.last = max([e["n"] for e in self.read()] + kept, default=0)
 
     def read(self) -> list[dict]:
+        try:
+            text = self.file.read_bytes().decode(errors="replace")
+        except FileNotFoundError:
+            return []
         out = []
-        for line in read_text(self.file).splitlines():
-            with contextlib.suppress(ValueError):   # cut off while it was written: its change never came
+        for line in text.splitlines():
+            try:
                 e = json.loads(line)
-                if isinstance(e, dict) and isinstance(e.get("n"), int) and isinstance(e.get("path"), str):
-                    out.append(e)
+            except (ValueError, RecursionError):    # cut off while it was written: its change never came
+                continue
+            if not self.sound(e):
+                raise Problem(f"{self.file} holds a line that Move did not write. Nothing was changed.")
+            out.append(e)
         return out
+
+    @staticmethod
+    def sound(e) -> bool:
+        """An entry as it is written here: about a path below the home folder, with the version from
+        before in the one place it has for that."""
+        if not isinstance(e, dict) or type(e.get("n")) is not int or e["n"] < 1 or not isinstance(e.get("path"), str):
+            return False
+        return (in_places("~/" + e["path"], ("~/",))
+                and e.get("kept", "") in ("", f"kept/{e['n']}/{PurePosixPath(e['path']).name}"))
 
     def open(self) -> list[dict]:
         """The changes that are not undone yet, oldest first."""
@@ -3400,56 +3488,90 @@ class Journal:
             f.flush()
             os.fsync(f.fileno())
 
-    def make_folders(self, path: Path) -> None:
+    def place(self, path: Path, undoing: bool = False):
+        """The way to a place in the home folder: for a change to it, or for undoing one."""
+        return way_to(path, self.home, "your home folder", links=not undoing)
+
+    def drawer(self, folder: str, n: int, name: str):
+        """The way to the place in the state folder for the version that a change took away."""
+        return way_to(private_folder(private_folder(self.state / folder) / str(n)) / name, self.state)
+
+    def make_folders(self, path: Path, undoing: bool = False) -> None:
         """Makes the folders a path needs, each noted, so that undoing leaves no empty ones behind."""
         for p in reversed([p for p in path.parents if not os.path.lexists(p)]):
-            self.last += 1
-            self.write({"n": self.last, "path": p.relative_to(self.home).as_posix(), "folder": True})
-            p.mkdir()
+            with self.place(p, undoing) as (place, real):
+                if not undoing:
+                    self.last += 1
+                    self.write({"n": self.last, "path": real, "folder": True})
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(place)
 
-    def keep(self, path: Path, move: bool = False) -> None:
-        """Keeps what is at a path (as a copy, or by moving it away) and notes that it changes."""
+    def keep(self, place: Path, real: str, move: bool = False) -> None:
+        """Keeps what is at a place and notes that it changes. A file or a link stays where it is until
+        the new one takes its place, unless it is to be moved away as everything else is."""
         self.last += 1
-        entry = {"n": self.last, "path": path.relative_to(self.home).as_posix(), "kept": "", "time": time.strftime("%F %T")}
-        kept = self.state / "kept" / str(self.last) / path.name
-        if os.path.lexists(path):
-            entry["kept"] = kept.relative_to(self.state).as_posix()
-            private_folder(kept.parent.parent)
-            private_folder(kept.parent)
-            if not move:
-                copy_any(path, kept)
-        self.write(entry)
-        if move and entry["kept"]:
-            move_any(path, kept)
+        entry = {"n": self.last, "path": real, "time": time.strftime("%F %T")}
+        if not os.path.lexists(place):
+            self.write(entry)
+            return
+        entry["kept"] = f"kept/{self.last}/{place.name}"
+        with self.drawer("kept", self.last, place.name) as (kept, _):
+            if move or not is_regular_or_link(place):
+                self.write({**entry, "inode": os.lstat(place).st_ino})
+                move_any(place, kept)
+            else:
+                copy_any(place, kept)
+                self.write({**entry, "inode": os.lstat(kept).st_ino})
+
+    @contextlib.contextmanager
+    def change(self, path: Path, move: bool = False):
+        """Keeps and notes what is at a path, and gives the way to it for what comes instead."""
+        self.make_folders(path)
+        with self.place(path) as (place, real):
+            self.keep(place, real, move)
+            yield place
 
     def undo(self, tell) -> int:
         """Puts everything back, newest change first. Returns how many could not be put back."""
-        aside, bad = self.state / f"undone-{time.strftime('%Y%m%d-%H%M%S')}", 0
+        aside, bad = free_name(self.state / f"undone-{time.strftime('%Y%m%d-%H%M%S')}").name, 0
         for e in reversed(self.open()):
-            path, kept = self.home / e["path"], self.state / e["kept"] if e.get("kept") else None
             try:
-                if e.get("folder"):
-                    with contextlib.suppress(OSError):      # not empty: something of yours is in it now
-                        path.rmdir()
-                elif kept is not None and not os.path.lexists(kept):
-                    if not os.path.lexists(path):
-                        tell(f"~/{e['path']}: the version from before is gone")
-                        bad += 1
-                        continue
-                    # else the run was cut off before it changed anything here
-                elif kept is None or not same_content(path, kept):
-                    if os.path.lexists(path):
-                        private_folder(aside)
-                        private_folder(aside / str(e["n"]))
-                        move_any(path, aside / str(e["n"]) / path.name)
-                    if kept is not None:
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        move_any(kept, path)
+                self.undo_change(e, self.home / e["path"], aside)
                 self.write({"n": e["n"], "path": e["path"], "undone": True})
-            except OSError as err:
-                tell(f"~/{e['path']}: {err.strerror or err}")
+            except (OSError, Problem) as err:
+                if e.get("folder"):     # one with something of yours in it stays, and one that is elsewhere by now
+                    continue
+                why = getattr(err, "strerror", None) or str(err)
+                if isinstance(err, Outside):
+                    why += ", left as it is" + (f". The version from before: {self.state / e['kept']}" if e.get("kept") else "")
+                tell(f"~/{e['path']}: {why}")
                 bad += 1
         return bad
+
+    def undo_change(self, e: dict, path: Path, aside: str) -> None:
+        kept = self.state / e["kept"] if e.get("kept") else None
+        if e.get("folder"):
+            with self.place(path, undoing=True) as (place, _):
+                os.rmdir(place)
+        elif kept is None:
+            if not gone(path):
+                with self.place(path, undoing=True) as (place, _):
+                    self.put_aside(place, e["n"], aside)
+        elif gone(kept):
+            # it never left when the run was cut off, or is back already when the undoing was
+            if gone(path) or os.lstat(path).st_ino != e.get("inode"):
+                raise OSError(errno.ENOENT, "the version from before is gone")
+        else:
+            self.make_folders(path, undoing=True)
+            with self.place(path, undoing=True) as (place, _), self.drawer("kept", e["n"], path.name) as (kept, _):
+                if not same_content(place, kept):
+                    self.put_aside(place, e["n"], aside)
+                    move_any(kept, place)
+
+    def put_aside(self, place: Path, n: int, folder: str) -> None:
+        if os.path.lexists(place):
+            with self.drawer(folder, n, place.name) as (there, _):
+                move_any(place, there)
 
 
 def current_look(env: Env) -> dict:
@@ -3612,6 +3734,39 @@ class Restore:
         another program of yours could swap in the meantime."""
         return run([SUDO, "--", *argv], input=data, capture=False).returncode == 0
 
+    def not_for_root(self, dest: Path) -> str:
+        """Why root does not write to a place, if there is a reason. Every folder on the way has to be a
+        real one that only root can change. Then the place is where its name says, and nobody else can
+        lead root to another one between this look and the writing. Folders that are missing are made
+        by root."""
+        path = "/" + dest.relative_to(self.env.root).as_posix()
+        if not in_places(path, ROOT_PLACES):
+            return "not a place Move writes to"
+        for folder in ("/", *(str(p) for p in reversed(PurePosixPath(path).parents[:-1]))):
+            there = self.env.sys(folder)
+            try:
+                info = os.lstat(there)
+            except FileNotFoundError:
+                return ""
+            except OSError:
+                return f"behind {folder}, which you cannot look at"
+            if stat.S_ISLNK(info.st_mode):
+                return f"behind {folder}, a link to {os.readlink(there)}"
+            if not stat.S_ISDIR(info.st_mode):
+                return f"behind {folder}, which is no folder"
+            if info.st_uid != self.env.root_uid or info.st_mode & 0o022:
+                return f"in {folder}, which others than root can change"
+        return ""
+
+    def write_as_root(self, dest: Path, *commands: list[str], data: bytes | None = None) -> bool:
+        """Runs the commands that make a file, a link or a folder outside the home folder. The way there
+        was looked at before you were asked, and is again now: a question can stay open for long."""
+        return not self.not_for_root(dest) and all(self.sudo(argv, data) for argv in commands)
+
+    def file_as_root(self, dest: Path, data: bytes, mode: int) -> bool:
+        return self.write_as_root(dest, ["/usr/bin/install", "-D", "-T", "-m", f"{mode:o}", "-o", "root", "-g", "root",
+                                         "/dev/stdin", str(dest)], data=data)
+
     def installed(self) -> set:
         """The names of the installed packages."""
         r = run([PACMAN, "-Qq"])
@@ -3627,35 +3782,35 @@ class Restore:
         return [r for r in repos if not self.env.sys(f"/var/lib/pacman/sync/{r}.db").is_file()]
 
     def put_file(self, dest: Path, data: bytes, mode: int) -> None:
-        self.journal.make_folders(dest)
-        self.journal.keep(dest, move=dest.is_dir() and not dest.is_symlink())
-        atomic_write(dest, data, mode)
+        with self.journal.change(dest) as place:
+            atomic_write(place, data, mode)
 
     def put_link(self, dest: Path, target: str) -> None:
-        self.journal.make_folders(dest)
-        self.journal.keep(dest, move=True)
-        os.symlink(target, dest)
+        with self.journal.change(dest, move=True) as place:
+            os.symlink(target, place)
 
     def put_folder(self, src: Path, dest: Path) -> None:
         """Moves a folder of the transfer file to its place. What is there goes to the state folder.
         From another file system it is copied next to its place first: it is there whole or not at all."""
         self.journal.make_folders(dest)
-        if os.stat(src).st_dev == os.stat(dest.parent).st_dev:
-            self.journal.keep(dest, move=True)
-            os.rename(src, dest)
-            return
-        tmp = Path(tempfile.mkdtemp(prefix=f".{NAME}-", dir=dest.parent))
-        try:
-            copy_tree(src, tmp / "new")
-            self.journal.keep(dest, move=True)
-            os.rename(tmp / "new", dest)
-        finally:
-            remove_tree(tmp)
+        with self.journal.place(dest) as (place, real):
+            if os.stat(src).st_dev == os.stat(place.parent).st_dev:
+                self.journal.keep(place, real, move=True)
+                os.rename(src, place)
+                return
+            with folder_beside(place) as tmp:
+                copy_tree(src, tmp / "new")
+                self.journal.keep(place, real, move=True)
+                os.rename(tmp / "new", place)
 
     def outside(self, dest: Path) -> str:
-        """Set when a place in the home folder lies behind a link that leads out of it."""
+        """Why nothing can be put at a place in the home folder: it lies behind a link that leads out
+        of it, or behind something that is no folder. The journal looks again when it is written."""
         real = Path(os.path.realpath(dest.parent))
-        return "" if real.is_relative_to(self.real_home) else f"in {real}, outside your home folder"
+        if not real.is_relative_to(self.real_home):
+            return f"in {real}, outside your home folder"
+        there = next(p for p in dest.parents if os.path.lexists(p))
+        return "" if there.is_dir() else f"behind {there}, which is no folder"
 
     def not_ours(self, dest: Path) -> str:
         """Why a place in the home folder is left alone: it is a link, or it lies behind one that
@@ -3842,28 +3997,45 @@ class Restore:
             return False
         return self.confirm("Start the transfer?", default=True)
 
+    def launchers_and_icons(self) -> list[Path]:
+        """The launchers in the home folder and the icons that go by their names, as Omarchy names them."""
+        def plain(f: Path) -> str:
+            return re.sub(r"[\W_]+", "-", f.stem.lower()).strip("-")
+
+        share = self.home / ".local/share"
+        launchers = sorted(share.glob("applications/*.desktop"))
+        names = {plain(f) for f in launchers}
+        icons = [f for folder in ("applications/icons", "icons/hicolor/256x256/apps") for f in sorted(share.glob(folder + "/*"))
+                 if plain(f) in names]
+        return [f for f in launchers + icons if is_regular_or_link(f)]
+
     def step_remove(self) -> bool:
         o = self.out
         o.heading("Removing what you removed")
         if "flag:preinstalls-removed" in self.items:
             marker = self.home / ".local/state/omarchy/preinstalls-removed"
             text = "Omarchy's “Remove preinstalls”: web apps, TUIs and the preinstalled desktop apps, also ones you added here"
+            todo = "Remove the preinstalled apps, as on the old machine: omarchy-remove-preinstalls"
+            files = [*self.launchers_and_icons(), marker]
+            held = next(filter(None, map(self.outside, files)), "")
             if marker.exists():
                 o.ok("Preinstalled apps are already removed")
+            elif held:
+                o.warn(f"Preinstalled apps: some of their files are {held}, left as they are")
+                self.manual.append(todo)
             elif self.dry:
                 o.info(f"Would run {text}")
             elif self.confirm(f"Run {text}?", sensitive=True):
-                apps = self.home / ".local/share/applications"
-                for f in sorted([*apps.glob("*.desktop"), *apps.glob("icons/*")]) if apps.is_dir() else []:
-                    if is_regular_or_link(f):
-                        self.journal.keep(f)
+                for f in files:     # what it deletes and makes, kept and noted for --rollback first
+                    with self.journal.change(f):
+                        pass
                 run(["omarchy-remove-preinstalls"], capture=False)
                 if marker.exists():
                     self.changed.append("removed the preinstalled apps")
                 else:
                     self.skipped.append("preinstalled apps: not removed")
             else:
-                self.manual.append("Remove the preinstalled apps, as on the old machine: omarchy-remove-preinstalls")
+                self.manual.append(todo)
         drops = [it["data"]["name"] for it in self.kinds("remove-package") if not self.boot_package(it["data"]["name"])]
         drops = sorted(set(drops) & self.installed()) if drops else []
         if drops:
@@ -4300,10 +4472,10 @@ class Restore:
         shown = d["main"] if single else d["root"]
         target, system = self.place(shown), not shown.startswith("~/")
         releases = f"https://github.com/{repo}/releases/latest"
-        held = "" if system else self.not_ours(target)
+        held = self.not_for_root(target) if system else self.not_ours(target)
         if os.path.lexists(target) or held:
             o.warn(f"{name}: {shown} {'is ' + held if held else 'holds something else'}; left as it is")
-            self.manual.append(f"Install {name} yourself from {releases}: {shown} is in the way.")
+            self.manual.append(f"Install {name} yourself from {releases}: {shown} is {held or 'in the way'}.")
             return False
         pattern = step.get("asset", "*").replace("{arch}", arch)
         try:
@@ -4353,23 +4525,18 @@ class Restore:
         if not system:
             self.put_new(ready, target)
             return ""
-        if single:
-            ok = self.sudo(["/usr/bin/install", "-D", "-T", "-m", "755", "-o", "root", "-g", "root", "/dev/stdin", str(target)],
-                           file.read_bytes())
-        else:
-            ok = self.sudo_folder(ready, target)
+        ok = self.file_as_root(target, file.read_bytes(), 0o755) if single else self.folder_as_root(ready, target)
         return "" if ok else f"could not write {target}"
 
     def put_new(self, src: Path, dest: Path) -> None:
         """Puts a downloaded file or folder where nothing is."""
-        self.journal.make_folders(dest)
-        self.journal.keep(dest)
-        move_any(src, dest)
+        with self.journal.change(dest) as place:
+            move_any(src, place)
 
-    def sudo_folder(self, source: Path, target: Path) -> bool:
+    def folder_as_root(self, source: Path, target: Path) -> bool:
         """Unpacks an app as root into a new folder, from a stream with nothing but plain files,
         folders and links that stay inside (see for_root)."""
-        if not self.sudo(["/usr/bin/mkdir", "-p", str(target.parent)]) or not self.sudo(["/usr/bin/mkdir", "-m", "755", str(target)]):
+        if not self.write_as_root(target, ["/usr/bin/mkdir", "-p", str(target.parent)], ["/usr/bin/mkdir", "-m", "755", str(target)]):
             return False
         with subprocess.Popen([SUDO, "--", TAR, "-x", "-p", "-C", str(target)], stdin=subprocess.PIPE) as p:
             with contextlib.suppress(BrokenPipeError), tarfile.open(fileobj=p.stdin, mode="w|") as tar:
@@ -4389,14 +4556,16 @@ class Restore:
             if os.path.lexists(path):
                 self.skipped.append(f"{link['path']}: something is in the way of the link to {name}")
                 continue
-            if link["path"].startswith("~/"):
-                if held := self.outside(path):
-                    self.skipped.append(f"{link['path']}: {held}, left as it is")
-                    continue
+            home = link["path"].startswith("~/")
+            held = self.outside(path) if home else self.not_for_root(path)
+            if held:
+                self.skipped.append(f"{link['path']}: {held}, left as it is")
+                continue
+            if home:
                 self.put_link(path, str(target))
             elif not (self.confirm(f"Link {link['path']} to {link['target']} (sudo)?", default=True, sensitive=True)
-                      and self.sudo(["/usr/bin/mkdir", "-p", str(path.parent)])
-                      and self.sudo(["/usr/bin/ln", "-sT", str(target), str(path)])):
+                      and self.write_as_root(path, ["/usr/bin/mkdir", "-p", str(path.parent)],
+                                             ["/usr/bin/ln", "-sT", str(target), str(path)])):
                 self.manual.append(f"Link {name}: sudo ln -s {shlex.quote(link['target'])} {shlex.quote(link['path'])}")
                 continue
             self.changed.append(f"{link['path']} → {link['target']}")
@@ -4538,8 +4707,8 @@ class Restore:
             elif os.path.lexists(f):
                 o.info(f"Remove launcher {it['label']}")
                 if not self.dry:
-                    self.journal.keep(f, move=True)
-                    self.changed.append(f"removed launcher {it['label']}")
+                    with self.journal.change(f, move=True):
+                        self.changed.append(f"removed launcher {it['label']}")
         for rec, dest, data, notes, status in self.planned_files():
             rel = dest.relative_to(self.home).as_posix()
             if status == "machine-local":
@@ -4667,16 +4836,30 @@ class Restore:
                                    "add it to the boot loader's settings yourself if you want it here")
         return True
 
+    def system_now(self, dest: Path) -> tuple[bytes | None, str]:
+        """What is at the place of a system file, and why it has to stay, if there is a reason."""
+        if why := self.not_for_root(dest):
+            return None, why
+        try:
+            info = os.lstat(dest)
+        except FileNotFoundError:
+            return None, ""
+        except OSError:
+            return None, "not readable for you"
+        if stat.S_ISLNK(info.st_mode):
+            return None, f"a link to {os.readlink(dest)}"
+        data = read_bytes(dest)
+        return data, "" if data is not None else "not readable for you"
+
     def system_file(self, rec: dict, path: str, detail: str) -> None:
         """Offers one system file, with what it changes, and writes it as root."""
         o, dest = self.out, self.env.sys(path)
         source = (self.bundle / "files" / rec["path"]).read_bytes()
         data = self.rewrite(source) if rec.get("text") else source
-        before = read_bytes(dest)
-        if before == data:
+        if read_bytes(dest) == data:
             return
-        if dest.is_symlink() or (before is None and os.path.lexists(dest)):
-            why = f"a link to {os.readlink(dest)}" if dest.is_symlink() else "not readable for you"
+        before, why = self.system_now(dest)
+        if why:
             o.warn(f"{path}: {why}, left as it is")
             self.skipped.append(f"{path}: {why}, left as it is")
             return
@@ -4702,15 +4885,16 @@ class Restore:
         if answer not in ("y", "yes", "j", "ja"):
             self.skipped.append(f"{path}: not installed")
             return
-        if dest.is_symlink() or read_bytes(dest) != before:
+        if self.system_now(dest) != (before, ""):
             self.skipped.append(f"{path}: it changed while you were asked, left as it is")
             return
+        old = ""
         if before is not None:      # not part of --rollback, but there to go back to
-            private_folder(self.state / "system-files")
-            atomic_write(self.state / "system-files" / path.lstrip("/").replace("/", "-"), before)
-        argv = ["/usr/bin/install", "-D", "-T", "-m", f"{mode:o}", "-o", "root", "-g", "root", "/dev/stdin", str(dest)]
-        if self.sudo(argv, data) and read_bytes(dest) == data:
-            self.changed.append(path + (f" (the version from before is in {self.state / 'system-files'})" if before is not None else ""))
+            kept = free_name(private_folder(self.state / "system-files") / path.lstrip("/"))
+            atomic_write(kept, before)
+            old = f" (the version from before: {kept})"
+        if self.file_as_root(dest, data, mode) and read_bytes(dest) == data:
+            self.changed.append(path + old)
             self.reboot = self.reboot or not path.startswith("/usr/local/")
         else:
             self.skipped.append(f"{path}: could not be installed")
@@ -4924,6 +5108,7 @@ class Restore:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
                 raise Problem("This transfer is already running in another window") from e
+            self.journal = Journal(self.home, self.state)       # as it is now that nobody else writes to it
             yield
 
     def runs_step(self, step: str) -> bool:
@@ -4956,7 +5141,7 @@ class Restore:
             try:
                 ok = getattr(self, f"step_{step}")()
             except Exception as e:      # say where it stopped
-                said = str(e) if isinstance(e, Problem) else f"{type(e).__name__}: {e}"
+                said = str(e) if isinstance(e, (Problem, Outside)) else f"{type(e).__name__}: {e}"
                 self.out.error(f"Stopped at {step}: {said}")
                 self.out.error("Run the file again to continue. If it stops here again, send this message along.")
                 return 1
@@ -4985,11 +5170,11 @@ class Restore:
             if not self.confirm("Put your home folder back the way it was before the transfer?"):
                 return 1
             bad = self.journal.undo(o.warn)
-            look = load_json(self.state / "look.json")
+            look = {what: v for what, v in load_json(self.state / "look.json").items() if isinstance(v, str)}
             if look and self.session:
                 self.set_look(look)
-            elif look:
-                o.warn(f"No Hyprland session: set the theme from before yourself: omarchy theme set {shlex.quote(str(look.get('theme')))}")
+            elif look.get("theme"):
+                o.warn(f"No Hyprland session: set the theme from before yourself: omarchy theme set {shlex.quote(look['theme'])}")
             if bad:
                 o.error(f"{count(bad, 'change')} could not be undone. Fix the problem and run --rollback again.")
                 return 1

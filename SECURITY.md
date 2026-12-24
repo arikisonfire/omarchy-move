@@ -58,9 +58,9 @@ archives or read pictures, and files over 64 MB are only named. Treat every tran
 ## The transfer file
 
 - It is created with mode 0700, and Move refuses a folder that belongs to another account or that others can write
-  to. A drive with FAT or exFAT knows no such rights: whoever has the drive can read it. Copies made on the way are
-  in `~/.cache/omarchy-move`, which only you can open, and are deleted at the end, also after an error or a stop
-  (after a crash, at the next start).
+  to, also if that is true of a folder above it. A drive with FAT or exFAT knows no such rights: whoever has the
+  drive can read it. Copies made on the way are in `~/.cache/omarchy-move`, which only you can open, and are deleted
+  at the end, also after an error or a stop (after a crash, at the next start).
 - **Without a password** everyone who gets the file can read all of it. Its name and its first lines name the
   machine.
 - **With a password** the content is encrypted with GnuPG: AES-256 with an integrity check, the key derived from
@@ -75,8 +75,19 @@ archives or read pictures, and files over 64 MB are only named. Treat every tran
 
 - The file unpacks into a new folder in `~/.cache/omarchy-move` that only you can open, and deletes it when it ends.
 - Names of packages, services, groups, extensions and files from the transfer file are checked before a command
-  gets them, and paths cannot leave the places they belong to. Links that this machine has in your home folder are
-  not written through: the version from the old machine is laid out for you to compare.
+  gets them, and paths cannot leave the places they belong to.
+- **Changes in your home folder stay in it.** A file that is a link on this machine is not written through, and
+  nothing changes behind a link that leads out of your home folder: the version from the old machine is laid out for
+  you to compare. A linked folder that is itself in your home folder, as with dotfiles, is used. Before each change
+  Move opens the folder, looks where it really is, and works in that open folder. One that is swapped at the last
+  moment makes no difference.
+- **`--rollback` works only where a change was made.** The journal names the real folder, without links. If there is
+  a link on the way by then, for example because the folder is on another drive now, the change is left as it is, and
+  Move says where the version from before is. A journal with a line Move did not write is refused as a whole.
+- **What Move writes with `sudo` goes only where nobody else can lead it.** That is below `/etc`, `/opt` and
+  `/usr/local`, and in `/usr/bin` for the link to an app. Every folder on the way has to be a real one that belongs to
+  root and that only root can change. Move looks before it asks you, and again right before it writes. If a folder does
+  not pass, the file is left out and the report says why.
 - `sudo` is used to install and remove packages, to switch on services, to join groups, to add Flathub, for files
   in `/etc`, for scripts in `/usr/local/bin`, and for apps in `/opt` or `/usr/local` with the links to them, each
   after a question. A file for `/etc` is shown first, as a comparison if there is one already. Root gets the content

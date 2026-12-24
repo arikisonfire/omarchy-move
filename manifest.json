@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.arikisonfire.move",
   "name": "Move",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "arikisonfire",
   "license": "MIT",
   "description": "Move your Omarchy setup to another machine: tick the settings, themes, plugins, projects and apps you want, get one file, run it on a fresh install",
