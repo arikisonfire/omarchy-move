@@ -107,6 +107,8 @@ downloads and before it replaces a project. If it stops, run it again: it contin
 where it stopped. The report at the end says what changed and what is left for you to
 do; it stays in `~/.local/state/omarchy-move`.
 
+Keep the old machine as it is until you have looked around on the new one.
+
 | Option | |
 | --- | --- |
 | `--list` | show what the file contains |
